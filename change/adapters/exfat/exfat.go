@@ -106,7 +106,31 @@ func (vol *Volume) VolumeIdentity(ctx context.Context) (string, error) {
 	return "exfat-serial:" + strconv.FormatUint(uint64(vol.e.VolumeSerialNumber()), 16), nil
 }
 
-// WalkFiles calls fn for every entry in the reachable directory tree.
+// walkOptions configures every walk of the volume.
+func walkOptions() libxfat.WalkOptions {
+	return libxfat.WalkOptions{OnSkip: refuseSkippedDirectory}
+}
+
+// refuseSkippedDirectory fails the walk on a directory libxfat steps over or
+// reads only in part.
+//
+// libxfat skips such a directory and carries on, and this adapter has no
+// channel for a partial walk: the subtree would drop out of the diff in
+// silence and its files read as created or deleted. A revisit is the one
+// exception, because the directory was already walked under its first name.
+// Any other reason, including one a later libxfat adds, fails.
+func refuseSkippedDirectory(path string, _ libxfat.Entry, reason libxfat.SkipReason, err error) error {
+	if reason == libxfat.SkipRevisit {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("directory %s not walked (%s): %w", path, reason, err)
+	}
+	return fmt.Errorf("directory %s not walked (%s)", path, reason)
+}
+
+// WalkFiles calls fn for every entry in the reachable directory tree. A
+// directory that cannot be walked in full fails it; see refuseSkippedDirectory.
 //
 // fn runs outside the library lock, so a callback that itself calls back into
 // this volume does not deadlock. The entries are collected first for that
@@ -210,7 +234,7 @@ func (vol *Volume) buildIndex(ctx context.Context) error {
 	}
 
 	index := make(map[vhdimap.FileID]libxfat.Entry)
-	err := vol.e.Walk(ctx, func(path string, parentFirstCluster uint32, entry libxfat.Entry) error {
+	err := vol.e.WalkWithOptions(ctx, walkOptions(), func(path string, parentFirstCluster uint32, entry libxfat.Entry) error {
 		fid, ok := vol.e.FileID(entry)
 		if !ok {
 			return nil

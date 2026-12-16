@@ -24,6 +24,114 @@ link time, so it reports what was actually compiled in and cannot be wrong.
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-16
+
+The satellite modules move to the current aoiflux library releases, and
+`change` now compares a volume whole or not at all. Only real partitions are
+opened, their offsets can no longer wrap, and a directory tree or `$MFT` that
+cannot be read in full refuses the volume instead of being compared in part.
+The core module is unchanged and still has no dependencies. No API change.
+
+### Changed
+
+- **The satellite modules use the current aoiflux library releases.**
+  `change` and `examples/changes` move to libext v0.4.2, libfat v0.3.5, libntfs
+  v0.3.6, libtable v0.2.4 and libxfat v1.4.2, from libext v0.4.0, libfat
+  v0.3.3, libntfs v0.3.4, libtable v0.2.3 and libxfat v1.4.0.
+  `examples/offsets` moves to libtable v0.2.4 and libext v0.4.2. libhfs v0.3.2
+  and libxfs v0.4.1 were already current. None of these releases removes or
+  renames API. Among their fixes, these reach a change report through the
+  adapters:
+  - exFAT entries whose names are 241 to 255 code units long are listed. They
+    used to be left out of the walk, live or deleted (libxfat v1.4.2).
+  - FAT entries with a byte from 0x7F up in the extension are listed. They used
+    to be dropped (libfat v0.3.4).
+  - An ext image with a forged inline-data size no longer ends the process with
+    an out-of-memory fatal error when the walk lists an inline directory (libext
+    v0.4.2).
+  - An NTFS boot sector that made libntfs panic with an integer divide by zero
+    is refused with an error (libntfs v0.3.5).
+- **A volume that cannot be read in full is refused, not compared in part.**
+  A walk that steps over part of a volume returns the same nil as a complete
+  one. The files it missed then read as deleted, or as created when only the
+  other state could be read, and nothing in the report said so. Each such
+  volume now fails, and is reported in a `change_volume` warning that names
+  the cause:
+  - **ext.** From v0.4.2, libext skips a directory it cannot list and records
+    a warning, where it used to end the walk. The adapter has no channel for
+    libext's warnings, so it sets `Options.StopOnReadError`, which keeps the
+    old behaviour.
+  - **FAT and exFAT.** libfat and libxfat have always stepped over a directory
+    they could not read, one naming a cluster outside the data area, and one
+    at the depth limit. libxfat also steps over a directory it could read only
+    in part. The adapters now hear about each skip through the `OnSkip`
+    callbacks that libfat v0.3.4 and libxfat v1.4.1 added, and fail the walk on
+    every reason but one. That one is a directory linked from two places,
+    which is read once under the name met first, so nothing is missing. A skip
+    reason a later library adds fails too.
+  - **NTFS.** libntfs v0.3.6 opens a volume whose `$MFT` run list does not fit
+    the volume, and reports it only through `MFTDataRunsError`. The walk then
+    skips every record the run list cannot locate. The adapter now refuses
+    such a volume with an error wrapping `libntfs.ErrInvalidMFTRuns`.
+
+### Fixed
+
+- **A partition entry whose byte range wraps is refused** rather than opened at
+  the wrapped offset. `OpenVolumes` multiplied each entry's start LBA and
+  length by the block size unchecked. A GPT entry starting at LBA 2^55+1 with
+  512-byte blocks wrapped to byte offset 512, which passes every later bounds
+  check, so a filesystem was looked for where the table records none. libtable
+  keeps such an entry and warns about it rather than dropping it, so this was
+  reachable from a crafted table. Offsets now come from libtable's checked
+  `Table.ByteRange`. An entry it cannot address is reported in an error that
+  names the partition and wraps `libtable.ErrOverflow`, and the remaining
+  partitions are still opened.
+- **Only real partitions are opened as volumes.** libtable maps the whole
+  disk, so its rows include the MBR and GPT structures, extended containers
+  and the free space between partitions. `OpenVolumes` tried every row. On
+  every GPT disk that added a warning for each header, entry array and gap.
+  Worse, free space that still held a deleted
+  partition's boot sector was opened and compared as if it were a live volume.
+  Rows libtable does not mark as allocated are now passed over. This predates
+  0.4.3.
+- **A partition table with no partitions, or a partition that cannot hold a
+  volume, is reported.** Both used to produce no volumes and no warning, which
+  reads the same as a disk where nothing changed. A table listing no
+  partitions, and a partition entry that starts at offset 0, holds no bytes, or
+  starts past the end of the disk, now each produce an error.
+
+### Tests
+
+- `TestUnaddressablePartitionIsRefused` builds a GPT, with valid CRCs and a
+  backup, whose only entry starts at LBA 2^55+1. It checks that no volume is
+  opened and that the only error wraps `libtable.ErrOverflow`. It fails against
+  the old arithmetic, which tried the entry at offset 512.
+- `TestOnlyRealPartitionsAreOpened` puts a FAT boot-sector signature in a GPT
+  disk's free space and checks that only the one real partition is tried.
+  `TestEmptyPartitionTableIsReported` checks that an empty GPT produces exactly
+  one error. Both fail against the old loop, which tried every row.
+- The FAT adapter's tests build a 1.44 MB FAT12 floppy by hand. A directory
+  whose chain runs into a bad cluster, and one naming a cluster past the data
+  area, each fail `WalkFiles`, and the bad-cluster one also fails the index
+  `FileByID` reads. A cross-linked directory still walks in full. All but the
+  last fail against the old adapter, which returned nil.
+- `TestSkipPolicy`, in the FAT and exFAT adapters, checks every skip reason
+  against the adapter's own walk options, including a reason the library has
+  yet to define. exFAT has no image-level test: its fixture needs boot,
+  up-case and entry-set checksums, and libxfat's own tests cover when each
+  reason is raised.
+- The NTFS adapter's tests build a 64 KiB volume whose `$MFT` record carries a
+  chosen run list. A run longer than the volume, and one starting past its
+  end, are refused with `libntfs.ErrInvalidMFTRuns`. A sound run list opens.
+  The refusals fail against the old adapter.
+- `TestPartitionSpanRefusesWrappingRanges`, `TestPartitionSpanOrdinaryEntry`
+  and `TestPartitionSpanDefaultsBlockSize` pin the offset helper: wrapping
+  starts and lengths at 512- and 4096-byte blocks, a range ending past
+  `math.MaxInt64`, an ordinary entry, and the 512-byte default for a table that
+  reports no block size.
+- `TestOpenOptionsStopOnReadError` checks that the ext adapter asks for
+  `StopOnReadError`. libext's own tests cover what the option does.
+
 ## [0.4.2] - 2026-10-29
 
 Two data-correctness fixes for differencing VHDX. Both returned wrong bytes with

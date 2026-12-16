@@ -8,12 +8,12 @@ require (
 )
 
 require (
-	github.com/aoiflux/libext v0.4.0 // indirect
-	github.com/aoiflux/libfat v0.3.3 // indirect
+	github.com/aoiflux/libext v0.4.2 // indirect
+	github.com/aoiflux/libfat v0.3.5 // indirect
 	github.com/aoiflux/libhfs v0.3.2 // indirect
-	github.com/aoiflux/libntfs v0.3.4 // indirect
-	github.com/aoiflux/libtable v0.2.3 // indirect
-	github.com/aoiflux/libxfat v1.4.0 // indirect
+	github.com/aoiflux/libntfs v0.3.6 // indirect
+	github.com/aoiflux/libtable v0.2.4 // indirect
+	github.com/aoiflux/libxfat v1.4.2 // indirect
 	github.com/aoiflux/libxfs v0.4.1 // indirect
 )
 

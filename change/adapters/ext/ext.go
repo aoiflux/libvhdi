@@ -43,22 +43,33 @@ var _ vhdimap.Filesystem = (*Volume)(nil)
 
 // Open reads the ext volume that begins at base within r.
 //
-// r is the whole decoded disk and size is its length. BaseOffset makes every
-// offset libext reports disk-absolute, and ImageSize bounds every read at the
-// disk's end rather than leaving the library to probe the reader for a size it
-// deliberately cannot see through the read-only wrapper.
+// r is the whole decoded disk and size is its length. See openOptions for how
+// the volume is opened.
 func Open(r io.ReaderAt, base, size int64) (*Volume, error) {
 	if r == nil {
 		return nil, fmt.Errorf("ext: nil reader")
 	}
-	fs, err := libext.OpenWithOptions(readonly.Wrap(r), libext.Options{
-		ImageSize:  uint64(size),
-		BaseOffset: base,
-	})
+	fs, err := libext.OpenWithOptions(readonly.Wrap(r), openOptions(base, size))
 	if err != nil {
 		return nil, fmt.Errorf("ext: open at %d: %w", base, err)
 	}
 	return &Volume{fs: fs, base: base}, nil
+}
+
+// openOptions returns the libext options for a volume at base within a disk of
+// the given size.
+//
+// ImageSize is given because the read-only wrapper hides the reader's size from
+// libext. StopOnReadError makes a directory that cannot be listed fail the
+// walk: from libext v0.4.2 the default skips it with a warning this adapter has
+// no channel for, so its subtree would drop out of the diff in silence and its
+// files read as created or deleted.
+func openOptions(base, size int64) libext.Options {
+	return libext.Options{
+		ImageSize:       uint64(size),
+		BaseOffset:      base,
+		StopOnReadError: true,
+	}
 }
 
 // Close releases the volume.
@@ -94,6 +105,10 @@ func (vol *Volume) VolumeIdentity(ctx context.Context) (string, error) {
 }
 
 // WalkFiles calls fn for every entry reachable from the root directory.
+//
+// A directory that cannot be listed ends the walk with its error rather than
+// being skipped, so a partial walk is never returned as a whole one. See
+// openOptions.
 //
 // The "." and ".." records are skipped. They name directories reported in their
 // own right, and letting them through would make every directory appear twice

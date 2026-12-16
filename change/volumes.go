@@ -99,21 +99,30 @@ func OpenVolumes(ctx context.Context, r io.ReaderAt, size int64) (vols []*Volume
 		return []*Volume{v}, nil
 	}
 
-	blockSize := int64(table.BlockSize)
-	if blockSize <= 0 {
-		blockSize = 512
-	}
-
+	allocated := 0
 	for _, p := range table.Partitions {
 		if err := ctx.Err(); err != nil {
 			return vols, append(errs, err)
 		}
 
-		base := int64(p.StartLBA) * blockSize
-		length := int64(p.LengthLBA) * blockSize
+		// libtable maps the whole disk: the table's own sectors, extended
+		// containers and free space come back as rows too. Free space can hold
+		// a deleted partition's boot sector, and opening it would compare a
+		// stale filesystem as though it were live.
+		if p.Flags&libtable.PartFlagAlloc == 0 {
+			continue
+		}
+		allocated++
+
+		base, length, ok := partitionSpan(table, p)
+		if !ok {
+			errs = append(errs, fmt.Errorf("partition %d (%s): byte range not addressable (start LBA %d, %d LBAs): %w",
+				p.Index, p.TypeName, p.StartLBA, p.LengthLBA, libtable.ErrOverflow))
+			continue
+		}
 		if base <= 0 || length <= 0 || base >= size {
-			// A zero-start or zero-length entry is a table artefact -- a GPT
-			// header pseudo-entry, an unused slot -- and not a volume.
+			errs = append(errs, fmt.Errorf("partition %d (%s): %d bytes at offset %d cannot hold a volume on a %d-byte disk",
+				p.Index, p.TypeName, length, base, size))
 			continue
 		}
 
@@ -127,6 +136,9 @@ func OpenVolumes(ctx context.Context, r io.ReaderAt, size int64) (vols []*Volume
 		vols = append(vols, v)
 	}
 
+	if allocated == 0 {
+		errs = append(errs, fmt.Errorf("change: %s partition table lists no partitions", table.Type))
+	}
 	return vols, errs
 }
 
@@ -260,6 +272,29 @@ func hasAt(buf []byte, off int, want string) bool {
 		return false
 	}
 	return string(buf[off:off+len(want)]) == want
+}
+
+// defaultBlockSize is the sector size assumed for a table that records none.
+const defaultBlockSize = 512
+
+// partitionSpan returns a partition's byte offset and length within the disk,
+// or ok false when the range cannot be addressed.
+//
+// The arithmetic must be checked: entries come off the disk and libtable keeps
+// an out-of-range one with a warning. Unchecked, a GPT entry at LBA 2^55+1
+// with 512-byte blocks wraps to offset 512, which passes every later bounds
+// check and opens a volume where none was recorded.
+func partitionSpan(t *libtable.Table, p libtable.Partition) (base, length int64, ok bool) {
+	tc := *t
+	if tc.BlockSize == 0 {
+		tc.BlockSize = defaultBlockSize
+	}
+	off, n, ok := tc.ByteRange(p)
+	if !ok {
+		return 0, 0, false
+	}
+	// ByteRange guarantees off+n <= math.MaxInt64.
+	return int64(off), int64(n), true
 }
 
 func partitionName(p libtable.Partition) string {

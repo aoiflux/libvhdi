@@ -11,6 +11,7 @@ package ntfs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -54,8 +55,14 @@ func Open(r io.ReaderAt, base, size int64) (*Volume, error) {
 		// Unreachable as libntfs stands. If it is ever reached, the value in
 		// hand is a write handle on evidence, and closing it is the only
 		// acceptable response.
-		v.Close()
-		return nil, fmt.Errorf("ntfs: volume at %d opened writable despite ReadOnly", base)
+		return nil, errors.Join(fmt.Errorf("ntfs: volume at %d opened writable despite ReadOnly", base), v.Close())
+	}
+	if err := v.MFTDataRunsError(); err != nil {
+		// libntfs opens a volume whose $MFT run list does not fit it and reports
+		// the damage only here. The walk then skips every record the run list
+		// cannot locate without a word, and each file in them would be reported
+		// deleted, so the volume is refused instead.
+		return nil, errors.Join(fmt.Errorf("ntfs: volume at %d: %w", base, err), v.Close())
 	}
 	return &Volume{v: v, base: base}, nil
 }

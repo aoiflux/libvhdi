@@ -237,7 +237,15 @@ which evidence was available rather than how good the answer is:
 **A document that reports no files is not a document that found no changes.**
 Check `Tier` first: `block` means no filesystem was read at all, which happens
 when the older image is missing, when the volume holds a format no adapter
-reads, or when `SkipVolumes` was set. The warnings say which.
+reads, when it could not be read in full, or when `SkipVolumes` was set. The
+warnings say which.
+
+**A volume is compared whole or not at all.** If the walk cannot list a
+directory, or the NTFS `$MFT` run list does not fit the volume, the volume is
+refused. A `change_volume` warning names the cause. A partial comparison would
+report every file it missed as deleted. The one exception is a directory
+linked from two places: it is read once, under the name met first, so nothing
+is missing.
 
 **The two states must be the same volume.** Comparing two different ones reports
 every file as changed, and nothing in the output would say the comparison was

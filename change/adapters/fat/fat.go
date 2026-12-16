@@ -110,9 +110,33 @@ func (vol *Volume) VolumeIdentity(ctx context.Context) (string, error) {
 	return "fat-volumeid:" + strconv.FormatUint(uint64(bs.VolumeID), 16), nil
 }
 
-// WalkFiles calls fn for every entry in the reachable directory tree.
+// walkOptions configures every walk of the volume, so WalkFiles and the index
+// cannot disagree about what it holds.
+func walkOptions() libfat.WalkOptions {
+	return libfat.WalkOptions{OnSkip: refuseSkippedDirectory}
+}
+
+// refuseSkippedDirectory fails the walk on a directory libfat steps over.
+//
+// libfat skips such a directory and carries on, and this adapter has no
+// channel for a partial walk: the subtree would drop out of the diff in
+// silence and its files read as created or deleted. A revisit is the one
+// exception, because the directory was already walked under its first name.
+// Any other reason, including one a later libfat adds, fails.
+func refuseSkippedDirectory(path string, _ libfat.DirEntry, reason libfat.SkipReason, err error) error {
+	if reason == libfat.SkipRevisit {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("directory %s not walked (%s): %w", path, reason, err)
+	}
+	return fmt.Errorf("directory %s not walked (%s)", path, reason)
+}
+
+// WalkFiles calls fn for every entry in the reachable directory tree. A
+// directory that cannot be walked fails it; see refuseSkippedDirectory.
 func (vol *Volume) WalkFiles(ctx context.Context, fn func(vhdimap.FileEntry) error) error {
-	err := vol.v.Walk(ctx, func(path string, parentFirstCluster uint32, e libfat.DirEntry) error {
+	err := vol.v.WalkWithOptions(ctx, walkOptions(), func(path string, parentFirstCluster uint32, e libfat.DirEntry) error {
 		entry, ok := vol.entryFrom(path, parentFirstCluster, e)
 		if !ok {
 			// No identity could be formed, so nothing downstream could refer to
@@ -215,7 +239,7 @@ func (vol *Volume) buildIndex(ctx context.Context) error {
 	// benefit. Two goroutines racing here both walk and the second overwrites
 	// an identical map, which costs a duplicate pass and never a wrong answer.
 	index := make(map[vhdimap.FileID]libfat.DirEntry)
-	err := vol.v.Walk(ctx, func(path string, parentFirstCluster uint32, e libfat.DirEntry) error {
+	err := vol.v.WalkWithOptions(ctx, walkOptions(), func(path string, parentFirstCluster uint32, e libfat.DirEntry) error {
 		fid, ok := vol.v.FileID(e)
 		if !ok {
 			return nil
