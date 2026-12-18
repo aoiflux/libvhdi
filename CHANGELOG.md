@@ -24,6 +24,81 @@ link time, so it reports what was actually compiled in and cannot be wrong.
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-18
+
+A PARTIALLY_PRESENT VHDX block, the kind most of a Hyper-V checkpoint is made
+of, is now read one run of written sectors at a time instead of one sector at a
+time. Reads return the same bytes as before; only the number of reads behind
+them changes. No API change.
+
+### Changed
+
+- **A partially present block takes one read per run of written sectors, not
+  one per sector.** `VHDXBlockReader` read each written sector of a state-7
+  block with its own `ReadAt`, so a fully written 2 MiB stretch cost 4096 reads.
+  On a differencing chain it undid work already done: the resolver merges a
+  block's sectors into runs by their bitmap bit and hands each run over in one
+  call, and the block reader split it back into sectors. Neighbouring sectors
+  that share a bitmap state are now served together, one `ReadAt` per written
+  run and one clear per unwritten one. A read that fails partway now reports
+  the bytes it delivered, as `io.ReaderAt` asks; the count used to stop at the
+  start of the failing sector.
+  - Reading one 2 MiB state-7 block from a file the OS has cached, so each
+    read costs a system call and no disk time: 4097 reads and 34 MB/s before,
+    2 reads and about 5.9 GB/s after when every sector is written; 69 MB/s to
+    about 2.0 GB/s with 64-sector runs. A block of alternating single sectors
+    has nothing to merge and is unchanged.
+  - Through the resolver, on a two-disk chain on file: 63 MB/s to 889 MB/s.
+  - Whole-disk SHA-256 of frozen Hyper-V checkpoints, each 127 GiB virtual,
+    with the chain resolved: a four-image Fedora chain 80–88 s to 49–50 s, a
+    seven-image Ubuntu chain 127–133 s to 113–117 s, and a three-image
+    Windows 10 chain 139–144 s to 109–113 s. Every 64 MiB piece and the extent
+    list matched 0.4.3. How much a chain gains depends on how much of it is
+    state-7 blocks.
+  - daffy, an image-diff tool, measured full file-level diffs of Hyper-V
+    checkpoints with an experimental version of this change at 1.6 to 5.3
+    times faster, with byte-identical reports.
+- **Extent mapping reads a partially present block's sector bitmap once.**
+  `Extents` classified a state-7 block of a non-differencing disk one sector
+  at a time, each with a one-byte read of the bitmap: 2048 reads for a 1 MiB
+  block. It now reads the bitmap bytes covering the range once and returns the
+  same extents. The specification allows state 7 only in differencing disks,
+  which take the resolver path and already read the bitmap once, so only an
+  unusual image reached this. `vhdxSectorPresent`, which `VirtualToFileOffset`
+  also uses, is now a one-sector call of the same code, so the two paths still
+  share one implementation of the bitmap rule.
+
+### Tests
+
+- `TestVHDXPartialBlockReadsMatchModel` compares reads of two consecutive
+  state-7 blocks with a byte model, at 512- and 4096-byte sectors, with the
+  blocks first in their chunk and partway into it. Layouts: every sector
+  written, none, one run in the middle, alternating sectors, and runs that
+  start, end or straddle bitmap byte boundaries. Reads start on every sector
+  edge, a byte either side of it and mid-sector, and run for lengths within a
+  sector, across sectors, and to the end of the second block.
+- `TestVHDXPartialBlockReadsEachRunOnce` counts the reads that reach the image:
+  one bitmap read per block and one payload read per written run the request
+  touches. It fails against 0.4.3, which took 4096 payload reads for a fully
+  written 2 MiB block.
+- `FuzzVHDXPartialBlockRead` holds reads to the same model for any bitmap,
+  range, sector size and position in the chunk.
+- `TestDifferencingVHDXPartialBlockReadsEachChildRunOnce` reads a state-7 block
+  of a differencing VHDX through the resolver and counts reads of the child's
+  file: one payload read per written run. It fails against 0.4.3, which made
+  1149 payload reads for three runs. It also pins the resolver's own bitmap
+  read on top of the block reader's, one per run, a known repeat the OS cache
+  absorbs.
+- `TestVHDXPartialBlockExtentsReadTheBitmapOnce` maps a state-7 block of a
+  non-differencing VHDX and requires one bitmap read, extents equal to a
+  per-sector model, and `VirtualToFileOffset` agreeing at every run edge. It
+  fails against 0.4.3, which made 2048 one-byte bitmap reads.
+- `BenchmarkVHDXPartialBlockRead` (block) reads a 2 MiB state-7 block from
+  memory and from a file for three layouts and reports reads per operation.
+  `BenchmarkSequentialReadDifferencingPartialBlock` (reader) reads a state-7
+  block through a chain on files. The existing benchmarks reach no state-7
+  block.
+
 ## [0.4.3] - 2026-12-16
 
 The satellite modules move to the current aoiflux library releases, and
@@ -842,7 +917,8 @@ the data stream, guarded by `TestFixedVHD_ReadAtDoesNotLeakFooter`.
 Initial release. VHD and VHDX parsing, fixed and dynamic disks, checksum
 verification.
 
-[Unreleased]: https://github.com/aoiflux/libvhdi/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/aoiflux/libvhdi/compare/v0.4.4...HEAD
+[0.4.4]: https://github.com/aoiflux/libvhdi/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/aoiflux/libvhdi/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/aoiflux/libvhdi/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/aoiflux/libvhdi/compare/v0.4.0...v0.4.1

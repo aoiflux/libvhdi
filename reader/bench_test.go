@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"path/filepath"
 	"testing"
 
 	"github.com/aoiflux/libvhdi/types"
@@ -157,6 +158,67 @@ func BenchmarkSequentialRead(b *testing.B) {
 		}
 		if n != int64(d.Size()) {
 			b.Fatalf("copied %d bytes, want %d", n, d.Size())
+		}
+	}
+}
+
+func BenchmarkSequentialReadDifferencingPartialBlock(b *testing.B) {
+	// Hyper-V checkpoints are made mostly of PARTIALLY_PRESENT blocks, so this
+	// is the path hashing or diffing a checkpoint spends its time in: through
+	// the resolver, into the child's block reader, on real files. The child
+	// holds alternating 64-sector runs over a fully present parent.
+	const (
+		blockSize  = vhdxDiffBlockSize
+		sectorSize = vhdxDiffSectorSize
+		piece      = 64 * 1024
+	)
+	var present []int
+	for s := range blockSize / sectorSize {
+		if (s/64)%2 == 0 {
+			present = append(present, s)
+		}
+	}
+
+	parent := buildVHDX(vhdxParams{
+		blockSize:       blockSize,
+		sectorSize:      sectorSize,
+		virtualDiskSize: vhdxDiffVirtual,
+		blockState:      types.BlockStateFullyAllocated,
+		payload:         repeatByte(0x5A, blockSize),
+		dataWriteGUID:   guidRightParent,
+		virtualDiskID:   idBase,
+	})
+	child := buildVHDX(vhdxParams{
+		blockSize:       blockSize,
+		sectorSize:      sectorSize,
+		virtualDiskSize: vhdxDiffVirtual,
+		hasParent:       true,
+		blockState:      types.BlockStatePartiallyAllocated,
+		presentSectors:  present,
+		payload:         repeatByte(0xC3, blockSize),
+		parentLinkage:   linkageValue(guidRightParent),
+		virtualDiskID:   idTop,
+	})
+	dir := writeChainDir(b, map[string][]byte{
+		"parent.vhdx": parent,
+		"child.vhdx":  child,
+	})
+
+	d, err := OpenFileWith(filepath.Join(dir, "child.vhdx"), &Options{RequireParentChain: true})
+	if err != nil {
+		b.Fatalf("OpenFileWith: %v", err)
+	}
+	defer d.Close()
+
+	buf := make([]byte, piece)
+	b.SetBytes(blockSize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for off := int64(0); off < blockSize; off += piece {
+			if _, err := d.ReadAt(buf, off); err != nil {
+				b.Fatalf("ReadAt(%d): %v", off, err)
+			}
 		}
 	}
 }

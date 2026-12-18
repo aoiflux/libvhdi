@@ -96,6 +96,117 @@ func TestVHDXPartialBlockExtentsExcludeUnwrittenSectors(t *testing.T) {
 	}
 }
 
+// TestVHDXPartialBlockExtentsReadTheBitmapOnce maps a state-7 block of a
+// non-differencing disk. Extent mapping used to classify it one sector at a
+// time, each with its own one-byte read of the sector bitmap: 2048 reads for a
+// 1 MiB block. The bitmap bytes covering the range are now read once, and the
+// extents must still be exactly the runs the bitmap describes.
+func TestVHDXPartialBlockExtentsReadTheBitmapOnce(t *testing.T) {
+	const (
+		blockSize  = vhdxDiffBlockSize
+		sectorSize = vhdxDiffSectorSize
+		sectors    = blockSize / sectorSize
+	)
+	present := presentRuns([2]int{0, 100}, [2]int{300, 301}, [2]int{1000, sectors})
+	inChild := make([]bool, sectors)
+	for _, s := range present {
+		inChild[s] = true
+	}
+
+	img := buildVHDX(vhdxParams{
+		blockSize:       blockSize,
+		sectorSize:      sectorSize,
+		virtualDiskSize: vhdxDiffVirtual,
+		blockState:      types.BlockStatePartiallyAllocated,
+		presentSectors:  present,
+		payload:         repeatByte(0xEE, blockSize),
+	})
+	counter := &regionCounter{r: bytes.NewReader(img)}
+	d, err := OpenVHDX(counter, int64(len(img)))
+	if err != nil {
+		t.Fatalf("OpenVHDX: %v", err)
+	}
+	defer d.Close()
+
+	// sectorAt reports whether the byte at a virtual offset is written. Block
+	// 0 is the only allocated block; the rest of the disk is not present.
+	sectorAt := func(off int64) bool {
+		return off < blockSize && inChild[off/sectorSize]
+	}
+
+	// modelExtents walks the range a sector at a time and joins neighbours of
+	// the same kind, which is what the merged extent list must equal.
+	modelExtents := func(at, length int64) []Extent {
+		var out []Extent
+		for pos := at; pos < at+length; {
+			step := min(sectorSize-pos%sectorSize, at+length-pos)
+			e := Extent{VirtualOffset: pos, Length: step, Kind: ExtentZero}
+			if sectorAt(pos) {
+				e.Kind = ExtentMapped
+				e.FileOffset = vhdxPayloadBlockOff + pos
+				e.Path = d.path
+			}
+			if n := len(out); n > 0 && out[n-1].End() == pos && out[n-1].Kind == e.Kind {
+				out[n-1].Length += step
+			} else {
+				out = append(out, e)
+			}
+			pos += step
+		}
+		return out
+	}
+
+	ranges := []struct {
+		name       string
+		at, length int64
+	}{
+		{"whole block", 0, blockSize},
+		{"mid-sector start", 100, 3*sectorSize + 50},
+		{"run edges", 99 * sectorSize, 203 * sectorSize},
+		{"into the next block", 900 * sectorSize, blockSize},
+	}
+	for _, r := range ranges {
+		t.Run(r.name, func(t *testing.T) {
+			counter.reset()
+			got, err := d.Extents(r.at, r.length)
+			if err != nil {
+				t.Fatalf("Extents: %v", err)
+			}
+			if counter.bitmap != 1 || counter.payload != 0 || counter.other != 0 {
+				t.Errorf("Extents read the image %d times in the bitmap, %d in the payload, %d elsewhere; want 1, 0, 0",
+					counter.bitmap, counter.payload, counter.other)
+			}
+
+			want := modelExtents(r.at, r.length)
+			if len(got) != len(want) {
+				t.Fatalf("Extents returned %d extents, want %d:\n got %+v\nwant %+v", len(got), len(want), got, want)
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Errorf("extent %d = %+v, want %+v", i, got[i], want[i])
+				}
+			}
+		})
+	}
+
+	// VirtualToFileOffset shares the bitmap rule, so it must agree at the
+	// edges of every run.
+	for _, s := range []int64{0, 99, 100, 299, 300, 301, 999, 1000, sectors - 1} {
+		for _, off := range []int64{s * sectorSize, s*sectorSize + sectorSize - 1} {
+			fileOffset, mapped, err := d.VirtualToFileOffset(off)
+			if err != nil {
+				t.Fatalf("VirtualToFileOffset(%d): %v", off, err)
+			}
+			if mapped != sectorAt(off) {
+				t.Errorf("VirtualToFileOffset(%d): mapped = %v, want %v", off, mapped, sectorAt(off))
+			}
+			if mapped && fileOffset != vhdxPayloadBlockOff+off {
+				t.Errorf("VirtualToFileOffset(%d) = %d, want %d", off, fileOffset, vhdxPayloadBlockOff+off)
+			}
+		}
+	}
+}
+
 // TestVHDXPartialBlockMappedBytesCountsOnlyWrittenSectors pins the accounting
 // that a sparse-aware acquisition uses to size its work.
 func TestVHDXPartialBlockMappedBytesCountsOnlyWrittenSectors(t *testing.T) {

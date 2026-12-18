@@ -258,35 +258,37 @@ func (br *VHDXBlockReader) readPartialBlock(dst []byte, blockFileOffset int64, b
 		return 0, err
 	}
 
-	// Process sector by sector, interleaving bitmap-checked reads with zero fills.
-	// dst[0] is block byte offsetInBlock, so dst[k] is read from block byte
-	// offsetInBlock+k. The first sector of an unaligned read starts partway in.
-	written := 0
-	for s := startSector; s < endSector; s++ {
-		sectorStart := int64(s)*int64(br.sectorSize) - offsetInBlock
-		if sectorStart < 0 {
-			sectorStart = 0
-		}
-		sectorEnd := int64(s+1)*int64(br.sectorSize) - offsetInBlock
-		if sectorEnd > int64(len(dst)) {
-			sectorEnd = int64(len(dst))
-		}
-		chunk := dst[sectorStart:sectorEnd]
+	present := func(sector uint64) bool {
+		bitPos := firstSectorInChunk + sector
+		return (bitmapSlice[bitPos/8-firstByte]>>(bitPos%8))&1 == 1 // LSB-first
+	}
 
-		// Check bitmap bit for this sector.
-		bitPos := firstSectorInChunk + s
-		byteOff := bitPos/8 - firstByte
-		bitOff := bitPos % 8
-		allocated := (bitmapSlice[byteOff]>>bitOff)&1 == 1
+	// Serve each run of sectors sharing a bitmap state together: one ReadAt per
+	// present run, not one per sector. Hyper-V checkpoints are mostly state-7
+	// blocks, and reading them a sector at a time cost 4096 reads per written
+	// 2 MiB. dst[0] is block byte offsetInBlock, so dst[k] is read from block byte
+	// offsetInBlock+k; the first run of an unaligned read starts partway in.
+	written := 0
+	for s := startSector; s < endSector; {
+		allocated := present(s)
+		run := s + 1
+		for run < endSector && present(run) == allocated {
+			run++
+		}
+
+		start := max(int64(s)*int64(br.sectorSize)-offsetInBlock, 0)
+		end := min(int64(run)*int64(br.sectorSize)-offsetInBlock, int64(len(dst)))
+		chunk := dst[start:end]
 
 		if allocated {
-			if _, err := br.reader.ReadAt(chunk, blockFileOffset+offsetInBlock+sectorStart); err != nil {
-				return written, err
+			if n, err := br.reader.ReadAt(chunk, blockFileOffset+offsetInBlock+start); err != nil {
+				return written + n, err
 			}
 		} else {
 			clear(chunk)
 		}
 		written += len(chunk)
+		s = run
 	}
 
 	return written, nil

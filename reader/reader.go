@@ -687,38 +687,85 @@ func (d *VirtualDisk) VirtualToFileOffset(virtualOffset int64) (fileOffset int64
 // offset-resolution and the extent-mapping paths need this answer, and when they
 // each had their own copy of the rule only one of them applied it -- extent
 // mapping reported such sectors as mapped while reads correctly served zeroes.
-// Keeping one implementation is what stops the two drifting apart again.
+// Keeping one implementation, vhdxPresentRuns, is what stops the two drifting
+// apart again.
 func (d *VirtualDisk) vhdxSectorPresent(blockIndex uint32, offsetInBlock int64) (bool, error) {
+	runs, err := d.vhdxPresentRuns(blockIndex, offsetInBlock, 1)
+	if err != nil {
+		return false, err
+	}
+	return runs[0].present, nil
+}
+
+// presentRun is a stretch of a PARTIALLY_PRESENT block whose sectors share a
+// bitmap state. start and end are byte offsets within the block, end exclusive.
+type presentRun struct {
+	start, end int64
+	present    bool
+}
+
+// vhdxPresentRuns splits [offsetInBlock, offsetInBlock+span) of a
+// PARTIALLY_PRESENT block into runs of sectors that share a bitmap state. The
+// bitmap bytes covering the range are read once: asking sector by sector cost
+// one read each. A chunk with no sector bitmap is a single absent run.
+func (d *VirtualDisk) vhdxPresentRuns(blockIndex uint32, offsetInBlock, span int64) ([]presentRun, error) {
 	if d.childBATvhdx == nil {
-		return false, errors.New("VHDX BAT not available")
+		return nil, errors.New("VHDX BAT not available")
 	}
 	if d.sectorSize == 0 || d.blockSize == 0 {
-		return false, errors.New("invalid VHDX BAT sector mapping")
+		return nil, errors.New("invalid VHDX BAT sector mapping")
 	}
 	chunkRatio := uint64(d.childBATvhdx.ChunkRatio)
 	if chunkRatio == 0 {
-		return false, errors.New("invalid VHDX BAT sector mapping")
+		return nil, errors.New("invalid VHDX BAT sector mapping")
+	}
+	// A range reaching past the block would read the next block's bits.
+	end := offsetInBlock + span
+	if offsetInBlock < 0 || span <= 0 || end > int64(d.blockSize) {
+		return nil, errors.New("libvhdi: sector range is outside the block")
 	}
 
 	chunkIndex := uint64(blockIndex) / chunkRatio
 	if int(chunkIndex) >= len(d.childBATvhdx.SectorBitmapOffsets) {
-		return false, nil
+		return []presentRun{{start: offsetInBlock, end: end}}, nil
 	}
 	bitmapOffset := d.childBATvhdx.SectorBitmapOffsets[chunkIndex]
 	if bitmapOffset < 0 {
-		return false, nil
+		return []presentRun{{start: offsetInBlock, end: end}}, nil
 	}
 
+	sectorSize := int64(d.sectorSize)
 	sectorsPerBlock := uint64(d.blockSize) / uint64(d.sectorSize)
-	blockInChunk := uint64(blockIndex) % chunkRatio
-	sectorInBlock := uint64(offsetInBlock) / uint64(d.sectorSize)
-	bitPos := blockInChunk*sectorsPerBlock + sectorInBlock
+	blockFirstBit := (uint64(blockIndex) % chunkRatio) * sectorsPerBlock
+	firstSector := offsetInBlock / sectorSize
+	lastSector := (end - 1) / sectorSize
 
-	var b [1]byte
-	if _, err := d.source.ReadAt(b[:], bitmapOffset+int64(bitPos/8)); err != nil {
-		return false, err
+	firstByte := (blockFirstBit + uint64(firstSector)) / 8
+	lastByte := (blockFirstBit + uint64(lastSector)) / 8
+	bitmap := make([]byte, lastByte-firstByte+1)
+	if _, err := d.source.ReadAt(bitmap, bitmapOffset+int64(firstByte)); err != nil {
+		return nil, err
 	}
-	return ((b[0] >> (bitPos % 8)) & 1) == 1, nil
+	present := func(sector int64) bool {
+		bit := blockFirstBit + uint64(sector)
+		return (bitmap[bit/8-firstByte]>>(bit%8))&1 == 1 // LSB-first
+	}
+
+	var runs []presentRun
+	for s := firstSector; s <= lastSector; {
+		state := present(s)
+		next := s + 1
+		for next <= lastSector && present(next) == state {
+			next++
+		}
+		runs = append(runs, presentRun{
+			start:   max(s*sectorSize, offsetInBlock),
+			end:     min(next*sectorSize, end),
+			present: state,
+		})
+		s = next
+	}
+	return runs, nil
 }
 
 // Size returns the total virtual disk size in bytes.

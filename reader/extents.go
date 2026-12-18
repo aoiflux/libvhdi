@@ -259,45 +259,39 @@ func (d *VirtualDisk) plainBlockExtent(blockIndex uint32, at, offsetInBlock, spa
 	return []Extent{e}, nil
 }
 
-// partialBlockExtents classifies a span of a PARTIALLY_PRESENT VHDX block one
-// sector at a time, so written and unwritten sectors are reported separately.
+// partialBlockExtents classifies a span of a PARTIALLY_PRESENT VHDX block by
+// its sector bitmap, one extent per run of written or unwritten sectors.
 //
-// Adjacent runs of the same kind are coalesced by the caller, so a block whose
-// sectors are all present still yields a single extent. This walks sector by
-// sector rather than reading the bitmap once, which is acceptable because the
-// specification confines state 7 to differencing files -- and a differencing
-// disk takes the resolver path instead, which loads the bitmap window once.
-// Reaching this code at all means the image is unusual.
+// The specification confines state 7 to differencing files, which take the
+// resolver path instead, so reaching this means the image is unusual. The
+// bitmap is still read once for the span: once per sector cost 2048 reads for
+// a 1 MiB block.
 func (d *VirtualDisk) partialBlockExtents(blockIndex uint32, at, offsetInBlock, span int64, chainIndex int) ([]Extent, error) {
-	sectorSize := int64(d.sectorSize)
-	if sectorSize <= 0 {
+	if d.sectorSize == 0 {
 		return nil, errors.New("libvhdi: sector size is zero")
 	}
 
-	var out []Extent
-	for pos := int64(0); pos < span; {
-		off := offsetInBlock + pos
+	entry := d.childBATvhdx.Entries[blockIndex]
+	if !entry.IsAllocated || entry.FileOffset < 0 {
+		return []Extent{{VirtualOffset: at, Length: span, Kind: ExtentZero}}, nil
+	}
 
-		// Bound this step to the end of the sector it starts in.
-		step := sectorSize - (off % sectorSize)
-		if pos+step > span {
-			step = span - pos
-		}
+	runs, err := d.vhdxPresentRuns(blockIndex, offsetInBlock, span)
+	if err != nil {
+		return nil, err
+	}
 
-		fileOffset, mapped, err := d.blockFileOffset(blockIndex, off)
-		if err != nil {
-			return nil, err
-		}
-
+	out := make([]Extent, 0, len(runs))
+	for _, r := range runs {
 		e := Extent{
-			VirtualOffset: at + pos,
-			Length:        step,
+			VirtualOffset: at + r.start - offsetInBlock,
+			Length:        r.end - r.start,
 			ChainIndex:    chainIndex,
 			Path:          d.path,
 		}
-		if mapped {
+		if r.present {
 			e.Kind = ExtentMapped
-			e.FileOffset = fileOffset
+			e.FileOffset = entry.FileOffset + r.start
 		} else {
 			// This disk is not differencing, so there is nothing beneath it to
 			// override: an unwritten sector is a genuine hole rather than a
@@ -305,8 +299,6 @@ func (d *VirtualDisk) partialBlockExtents(blockIndex uint32, at, offsetInBlock, 
 			e.Kind = ExtentZero
 		}
 		out = append(out, e)
-
-		pos += step
 	}
 	return out, nil
 }

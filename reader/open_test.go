@@ -141,7 +141,7 @@ func writeTempImage(t *testing.T, name string, data []byte) string {
 }
 
 // writeChainDir writes several images into one directory and returns it.
-func writeChainDir(t *testing.T, files map[string][]byte) string {
+func writeChainDir(t testing.TB, files map[string][]byte) string {
 	t.Helper()
 	dir := t.TempDir()
 	for name, data := range files {
