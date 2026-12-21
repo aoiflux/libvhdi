@@ -260,7 +260,7 @@ changed.
 the MFT, one record per file, so a file with several hard links appears under
 the name libntfs picks, and its other names are not listed. Look a file up by
 `file_number`, not by path, when it may have links, as the files Windows links
-into `WinSxS` do. 0.4.4 listed some of those other names by mistake: a name
+into `WinSxS` do. 0.4.3 listed some of those other names by mistake: a name
 held in an extension record was reported as a file of its own.
 
 **`DiffOptions.AllowPartialVolume` compares what can be read, and lists the
