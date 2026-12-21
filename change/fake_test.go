@@ -4,6 +4,7 @@ package change_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/aoiflux/libvhdi/vhdimap"
@@ -25,6 +26,17 @@ type fakeFS struct {
 
 	identityErr error
 	extentErr   map[vhdimap.FileID]error
+
+	// unwalked files are on the volume, so FileByID finds them, but sit where
+	// no walk reaches: under a directory a partial walk could not read.
+	unwalked map[vhdimap.FileID]fakeFile
+
+	// unreadable record numbers make FileByID fail, as a damaged record does.
+	unreadable map[uint64]bool
+
+	// skips are what WalkFilesPartial reports. WalkFiles fails while any are
+	// set, as every bundled adapter's strict walk does.
+	skips []vhdimap.WalkSkip
 }
 
 type fakeFile struct {
@@ -32,19 +44,59 @@ type fakeFile struct {
 	extents []vhdimap.FileExtent
 }
 
-var _ vhdimap.Filesystem = (*fakeFS)(nil)
+var (
+	_ vhdimap.Filesystem    = (*fakeFS)(nil)
+	_ vhdimap.PartialWalker = (*fakeFS)(nil)
+)
 
 func newFake(name, identity string) *fakeFS {
 	return &fakeFS{
-		name:     name,
-		identity: identity,
-		files:    make(map[vhdimap.FileID]fakeFile),
+		name:       name,
+		identity:   identity,
+		files:      make(map[vhdimap.FileID]fakeFile),
+		unwalked:   make(map[vhdimap.FileID]fakeFile),
+		unreadable: make(map[uint64]bool),
 		caps: vhdimap.Capabilities{
 			Name:           name,
 			StableIdentity: true,
 			HasGeneration:  true,
 		},
 	}
+}
+
+// hide moves a file the walk would have delivered to where no walk reaches it.
+func (f *fakeFS) hide(number, generation uint64) *fakeFS {
+	id := vhdimap.FileID{Number: number, Generation: generation}
+	f.unwalked[id] = f.files[id]
+	delete(f.files, id)
+	return f
+}
+
+// skip records something a partial walk could not read.
+func (f *fakeFS) skip(s vhdimap.WalkSkip) *fakeFS {
+	f.skips = append(f.skips, s)
+	return f
+}
+
+// skipDir records a directory, named as its entries name their parent, whose
+// listing could not be read.
+func (f *fakeFS) skipDir(parent uint64) *fakeFS {
+	return f.skip(vhdimap.WalkSkip{ID: vhdimap.FileID{Number: parent}, Reason: "read-error"})
+}
+
+// skipRecords records a run of records that could not be read, and makes a
+// lookup of any of them fail.
+func (f *fakeFS) skipRecords(first, count uint64) *fakeFS {
+	for n := first; n < first+count; n++ {
+		f.unreadable[n] = true
+	}
+	return f.skip(vhdimap.WalkSkip{ID: vhdimap.FileID{Number: first}, Records: count, Reason: "corrupt-record"})
+}
+
+// lookups makes FileByID authoritative, as DirectLookup promises.
+func (f *fakeFS) lookups() *fakeFS {
+	f.caps.DirectLookup = true
+	return f
 }
 
 // add places a file on the volume at one contiguous disk range.
@@ -106,6 +158,22 @@ func (f *fakeFS) VolumeIdentity(ctx context.Context) (string, error) {
 }
 
 func (f *fakeFS) WalkFiles(ctx context.Context, fn func(vhdimap.FileEntry) error) error {
+	if len(f.skips) > 0 {
+		return errFakeWalkIncomplete
+	}
+	return f.walk(ctx, fn)
+}
+
+func (f *fakeFS) WalkFilesPartial(ctx context.Context, fn func(vhdimap.FileEntry) error) ([]vhdimap.WalkSkip, error) {
+	if err := f.walk(ctx, fn); err != nil {
+		return nil, err
+	}
+	return append([]vhdimap.WalkSkip(nil), f.skips...), nil
+}
+
+var errFakeWalkIncomplete = errors.New("fake: part of the volume could not be read")
+
+func (f *fakeFS) walk(ctx context.Context, fn func(vhdimap.FileEntry) error) error {
 	for _, file := range f.files {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -117,12 +185,27 @@ func (f *fakeFS) WalkFiles(ctx context.Context, fn func(vhdimap.FileEntry) error
 	return nil
 }
 
+// FileByID answers from everything on the volume, walked or not, the way a
+// filesystem that reads records directly does.
 func (f *fakeFS) FileByID(ctx context.Context, id vhdimap.FileID) (vhdimap.FileEntry, error) {
-	file, ok := f.files[id]
-	if !ok {
-		return vhdimap.FileEntry{}, fmt.Errorf("fake: no file %d.%d", id.Number, id.Generation)
+	if f.unreadable[id.Number] {
+		return vhdimap.FileEntry{}, fmt.Errorf("fake: record %d does not read", id.Number)
 	}
-	return file.entry, nil
+	if file, ok := f.files[id]; ok {
+		return file.entry, nil
+	}
+	if file, ok := f.unwalked[id]; ok {
+		return file.entry, nil
+	}
+	for _, set := range []map[vhdimap.FileID]fakeFile{f.files, f.unwalked} {
+		for other := range set {
+			if other.Number == id.Number {
+				return vhdimap.FileEntry{}, fmt.Errorf("fake: record %d holds generation %d: %w",
+					id.Number, other.Generation, vhdimap.ErrIdentityReused)
+			}
+		}
+	}
+	return vhdimap.FileEntry{}, fmt.Errorf("fake: no file %d.%d: %w", id.Number, id.Generation, vhdimap.ErrFileNotFound)
 }
 
 func (f *fakeFS) ExtentsForFile(ctx context.Context, id vhdimap.FileID) ([]vhdimap.FileExtent, error) {
@@ -131,7 +214,7 @@ func (f *fakeFS) ExtentsForFile(ctx context.Context, id vhdimap.FileID) ([]vhdim
 	}
 	file, ok := f.files[id]
 	if !ok {
-		return nil, fmt.Errorf("fake: no file %d.%d", id.Number, id.Generation)
+		return nil, fmt.Errorf("fake: no file %d.%d: %w", id.Number, id.Generation, vhdimap.ErrFileNotFound)
 	}
 	return file.extents, nil
 }

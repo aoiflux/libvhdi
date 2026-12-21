@@ -16,6 +16,7 @@ package xfs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -32,7 +33,10 @@ type Volume struct {
 	base int64
 }
 
-var _ vhdimap.Filesystem = (*Volume)(nil)
+var (
+	_ vhdimap.Filesystem    = (*Volume)(nil)
+	_ vhdimap.PartialWalker = (*Volume)(nil)
+)
 
 // Open reads the XFS volume that begins at base within r.
 //
@@ -71,7 +75,10 @@ func (vol *Volume) Capabilities() vhdimap.Capabilities {
 		RecordsChanged:  c.MetadataChangeTimes,
 		HasNamedStreams: false,
 		HasJournal:      c.Journaled,
-		BaseOffset:      vol.base,
+		// FileByID asks the inode B+tree, by number, whether the inode is
+		// allocated.
+		DirectLookup: true,
+		BaseOffset:   vol.base,
 	}
 }
 
@@ -85,13 +92,68 @@ func (vol *Volume) VolumeIdentity(ctx context.Context) (string, error) {
 	return "xfs-uuid:" + strings.ToLower(sb.UUIDString()), nil
 }
 
-// WalkFiles calls fn for every entry reachable from the root directory.
+// strictWalkOptions makes a walk fail at the first inode that will not open or
+// directory that will not list in full. Without it libxfs records an anomaly
+// and carries on, and the subtree drops out of the diff in silence. No entry cap
+// is set: a capped walk returns nil without what lies past the cap.
+func strictWalkOptions() libxfs.WalkOptions {
+	return libxfs.WalkOptions{Strict: true}
+}
+
+// WalkFiles calls fn for every entry reachable from the root directory, or
+// fails; see strictWalkOptions.
 //
 // The "." and ".." records are skipped, for the reason they are on ext: they
 // name directories reported in their own right, and letting them through would
 // give every directory a second entry under its own identity.
 func (vol *Volume) WalkFiles(ctx context.Context, fn func(vhdimap.FileEntry) error) error {
-	err := vol.v.WalkRoot(ctx, func(path string, parentInode uint64, e libxfs.DirectoryEntry) error {
+	return vol.walk(ctx, strictWalkOptions(), fn)
+}
+
+// WalkFilesPartial is WalkFiles for a volume that may be damaged: what libxfs
+// cannot read is returned as skips rather than failing the walk.
+func (vol *Volume) WalkFilesPartial(ctx context.Context, fn func(vhdimap.FileEntry) error) ([]vhdimap.WalkSkip, error) {
+	var skips []vhdimap.WalkSkip
+	opts := libxfs.WalkOptions{OnSkip: func(path string, e libxfs.DirectoryEntry, reason libxfs.SkipReason, err error) error {
+		if s, ok := skipOf(path, e.InodeNumber, reason, err); ok {
+			skips = append(skips, s)
+		}
+		return nil
+	}}
+	if err := vol.walk(ctx, opts, fn); err != nil {
+		return nil, err
+	}
+	return skips, nil
+}
+
+// skipOf turns an omission libxfs reports into a vhdimap.WalkSkip. A revisit
+// is not one: the inode was delivered, or reported, under the name that
+// reached it first.
+//
+// An inode that would not open is a record, which libxfs leaves out of the
+// walk. A directory that would not list is named by its inode number, which is
+// what its entries carry as their parent. SkipEntryLimit leaves out every
+// entry still pending, wherever it sits, so like a reason this adapter does
+// not know it names no directory.
+func skipOf(path string, inode uint64, reason libxfs.SkipReason, err error) (vhdimap.WalkSkip, bool) {
+	s := vhdimap.WalkSkip{Path: path, Reason: string(reason)}
+	if err != nil {
+		s.Detail = err.Error()
+	}
+	switch reason {
+	case libxfs.SkipRevisit:
+		return vhdimap.WalkSkip{}, false
+	case libxfs.SkipInodeUnreadable:
+		s.ID, s.Records = vhdimap.FileID{Number: inode}, 1
+	case libxfs.SkipReadError:
+		s.ID = vhdimap.FileID{Number: inode}
+	}
+	return s, true
+}
+
+func (vol *Volume) walk(ctx context.Context, opts libxfs.WalkOptions, fn func(vhdimap.FileEntry) error) error {
+	root := vol.v.Superblock().RootDirectoryInodeNumber
+	_, err := vol.v.WalkWithOptions(ctx, root, opts, func(path string, parentInode uint64, e libxfs.DirectoryEntry) error {
 		if e.Name == "." || e.Name == ".." {
 			return nil
 		}
@@ -123,23 +185,23 @@ func (vol *Volume) WalkFiles(ctx context.Context, fn func(vhdimap.FileEntry) err
 // carries size and timestamps but no name or path. The engine prefers what a
 // walk delivered for precisely that reason; this is the fallback for an
 // identity a walk did not reach.
+//
+// A file that is gone is told from one that cannot be read; see inodeVerdict.
 func (vol *Volume) FileByID(ctx context.Context, id vhdimap.FileID) (vhdimap.FileEntry, error) {
 	if err := ctx.Err(); err != nil {
 		return vhdimap.FileEntry{}, err
 	}
 	ino, err := vol.v.OpenInode(id.Number)
+	deleted, err := inodeVerdict(id, ino, err)
 	if err != nil {
-		return vhdimap.FileEntry{}, fmt.Errorf("xfs: inode %d: %w", id.Number, err)
-	}
-	if uint64(ino.Generation) != id.Generation {
-		return vhdimap.FileEntry{}, fmt.Errorf("xfs: inode %d has generation %d, want %d: %w",
-			id.Number, ino.Generation, id.Generation, vhdimap.ErrIdentityReused)
+		return vhdimap.FileEntry{}, err
 	}
 
 	return vhdimap.FileEntry{
-		ID:    id,
-		Size:  int64(ino.Size),
-		IsDir: ino.FileMode&modeFormatMask == modeDirectory,
+		ID:      id,
+		Size:    int64(ino.Size),
+		IsDir:   ino.FileMode&modeFormatMask == modeDirectory,
+		Deleted: deleted,
 		Times: vhdimap.Times{
 			Created:  nanosToTime(ino.CreationTimeNS),
 			Modified: nanosToTime(ino.ModificationTimeNS),
@@ -147,6 +209,28 @@ func (vol *Volume) FileByID(ctx context.Context, id vhdimap.FileID) (vhdimap.Fil
 			Changed:  nanosToTime(ino.InodeChangeTimeNS),
 		},
 	}, nil
+}
+
+// inodeVerdict says what OpenInode's answer means for id: whether the file is
+// there and deleted, or an error when the inode holds a different file, holds
+// none, or could not be read.
+//
+// An inode the B+tree marks free, and a number no inode of this volume can
+// have, are vhdimap.ErrFileNotFound. libxfs reads every allocation group's
+// header when it opens a volume, so neither stands in for a group it could not
+// read. An allocated inode with no links left is a file deleted while something
+// held it open: gone from every directory.
+func inodeVerdict(id vhdimap.FileID, ino *libxfs.Inode, openErr error) (deleted bool, err error) {
+	switch {
+	case errors.Is(openErr, libxfs.ErrInodeNotFound), errors.Is(openErr, libxfs.ErrInvalidInodeNumber):
+		return false, fmt.Errorf("xfs: inode %d: %w: %w", id.Number, vhdimap.ErrFileNotFound, openErr)
+	case openErr != nil:
+		return false, fmt.Errorf("xfs: inode %d: %w", id.Number, openErr)
+	case uint64(ino.Generation) != id.Generation:
+		return false, fmt.Errorf("xfs: inode %d has generation %d, want %d: %w",
+			id.Number, ino.Generation, id.Generation, vhdimap.ErrIdentityReused)
+	}
+	return ino.NumberOfLinks == 0, nil
 }
 
 // ExtentsForFile returns the disk ranges backing a file's data and attribute

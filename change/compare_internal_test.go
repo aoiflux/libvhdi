@@ -162,6 +162,56 @@ func TestADeletedFilesReportEntryNamesTheFileItLost(t *testing.T) {
 	}
 }
 
+// TestAPartialVolumeCarriesWhatItSkippedAndDidNotCompare: the report is where
+// a reader learns the comparison was partial, so nothing the diff knew about it
+// may be lost on the way.
+func TestAPartialVolumeCarriesWhatItSkippedAndDidNotCompare(t *testing.T) {
+	diff := &VolumeDiff{
+		Capabilities: vhdimap.Capabilities{Name: "ext4"},
+		Partial:      true,
+		Skipped: []Skipped{{State: StateOlder, WalkSkip: vhdimap.WalkSkip{
+			Path: "/data", ID: vhdimap.FileID{Number: 12}, Reason: "read-error", Detail: "block 9: short read",
+		}}},
+		NotCompared: []Uncompared{
+			{Entry: vhdimap.FileEntry{ID: vhdimap.FileID{Number: 20, Generation: 4}, Path: "/new", Size: 9}, Reason: UncomparedAbsenceUnproven},
+			{Previous: vhdimap.FileEntry{ID: vhdimap.FileID{Number: 21, Generation: 1}, Name: "gone"}, Reason: UncomparedLookupFailed, Detail: "inode 21: read failed"},
+			{
+				Entry:    vhdimap.FileEntry{ID: vhdimap.FileID{Number: 22, Generation: 1}, Path: "/b"},
+				Previous: vhdimap.FileEntry{ID: vhdimap.FileID{Number: 22, Generation: 1}, Path: "/a"},
+				Reason:   UncomparedRenameUnproven,
+			},
+		},
+	}
+
+	got := toReport(&Volume{Base: 1 << 20}, diff)
+
+	if !got.Partial {
+		t.Error("Partial = false")
+	}
+	want := report.SkippedRegion{State: "older", Path: "/data", FileNumber: 12, Reason: "read-error", Detail: "block 9: short read"}
+	if len(got.Skipped) != 1 || got.Skipped[0] != want {
+		t.Errorf("Skipped = %+v, want [%+v]", got.Skipped, want)
+	}
+	wantFiles := []report.UncomparedFile{
+		{Path: "/new", FoundIn: "newer", FileNumber: 20, Generation: 4, Size: 9, Reason: "absence-unproven"},
+		{Path: "gone", FoundIn: "older", FileNumber: 21, Generation: 1, Reason: "lookup-failed", Detail: "inode 21: read failed"},
+		{Path: "/b", PreviousPath: "/a", FoundIn: "both", FileNumber: 22, Generation: 1, Reason: "rename-unproven"},
+	}
+	if len(got.NotCompared) != len(wantFiles) {
+		t.Fatalf("NotCompared = %+v, want %+v", got.NotCompared, wantFiles)
+	}
+	for i := range wantFiles {
+		if got.NotCompared[i] != wantFiles[i] {
+			t.Errorf("NotCompared[%d] = %+v, want %+v", i, got.NotCompared[i], wantFiles[i])
+		}
+	}
+
+	warnings := partialWarnings([]report.ChangedVolume{got, {Filesystem: "vfat"}})
+	if len(warnings) != 1 || warnings[0].Kind != "change_volume_partial" {
+		t.Errorf("warnings = %+v, want one change_volume_partial for the partial volume only", warnings)
+	}
+}
+
 // TestARenameCarriesBothPaths: a rename with no previous path is a rename the
 // reader cannot act on.
 func TestARenameCarriesBothPaths(t *testing.T) {

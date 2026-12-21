@@ -3,10 +3,12 @@
 package change
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
+	"strings"
 
 	"github.com/aoiflux/libvhdi/vhdimap"
 )
@@ -104,6 +106,18 @@ type VolumeDiff struct {
 	// the report rather than for a programmer, because an unexplained result is
 	// what gets over-read.
 	Notes []string
+
+	// Partial is set when DiffOptions.AllowPartialVolume let the comparison go
+	// ahead although part of either state could not be read. Changes then holds
+	// only what the skipped parts cannot have caused.
+	Partial bool
+
+	// Skipped lists what could not be read, in either state.
+	Skipped []Skipped
+
+	// NotCompared lists the files a partial comparison found but did not
+	// classify, sorted by path.
+	NotCompared []Uncompared
 }
 
 // DiffOptions controls a comparison.
@@ -119,8 +133,22 @@ type DiffOptions struct {
 
 	// MaxFiles caps how many changes are reported. Zero means no cap. When the
 	// cap is hit a note records it, so a truncated document cannot be mistaken
-	// for a complete one.
+	// for a complete one. A partial comparison's Skipped and NotCompared lists
+	// are capped at the same number, each on its own and each with its own note.
 	MaxFiles int
+
+	// AllowPartialVolume compares the readable part of a volume rather than
+	// failing on a state that cannot be read in full. It takes effect for a
+	// filesystem that implements vhdimap.PartialWalker; any other is walked
+	// whole or fails as before.
+	//
+	// The default is to refuse, because a missing directory reads as every file
+	// in it deleted. With this set the result says it is partial, lists what was
+	// skipped, and lists as not compared every file the skipped parts could have
+	// made look added, deleted or renamed. A filesystem that reports
+	// Capabilities.DirectLookup settles many of those by reading the file's own
+	// record; on one that cannot, every file found in only one state is listed.
+	AllowPartialVolume bool
 
 	// SkipDirectories leaves directories out of the result.
 	//
@@ -168,17 +196,29 @@ func Diff(ctx context.Context, from, to vhdimap.Filesystem, changed []vhdimap.By
 		return out, nil
 	}
 
-	oldEntries, err := inventory(ctx, from)
+	older, err := inventory(ctx, from, opts.AllowPartialVolume)
 	if err != nil {
 		return nil, fmt.Errorf("change: older state: %w", err)
 	}
-	newEntries, err := inventory(ctx, to)
+	newer, err := inventory(ctx, to, opts.AllowPartialVolume)
 	if err != nil {
 		return nil, fmt.Errorf("change: newer state: %w", err)
+	}
+	oldEntries, newEntries := older.entries, newer.entries
+
+	// rule stays nil unless something could not be read, so a whole volume
+	// takes exactly the path it always has.
+	var rule *partialRule
+	if older.partial() || newer.partial() {
+		rule = &partialRule{older: older, newer: newer, from: from, to: to}
+		out.Partial = true
+		out.Skipped = skippedOf(older, newer)
+		out.Notes = append(out.Notes, partialNotes(older, newer)...)
 	}
 
 	base := confidenceFor(caps)
 	changes := make([]FileChange, 0, 16)
+	var unreadable []string // sorted before use: they are found in map order
 
 	// Files present in the newer state: added, modified or renamed. Only those
 	// whose extents intersect a written range are examined, which is the whole
@@ -191,17 +231,32 @@ func Diff(ctx context.Context, from, to vhdimap.Filesystem, changed []vhdimap.By
 			continue
 		}
 
+		prev, existed := oldEntries[id]
+		if rule != nil {
+			reason, detail := UncomparedReason(""), ""
+			if existed {
+				reason = rule.inBoth(prev, entry)
+			} else {
+				reason, detail = rule.onlyInNewer(ctx, id)
+			}
+			if reason != "" {
+				out.NotCompared = append(out.NotCompared, Uncompared{
+					Entry: entry, Previous: prev, Reason: reason, Detail: detail,
+				})
+				continue
+			}
+		}
+
 		ranges, touched, err := changedWithin(ctx, to, id, written)
 		if err != nil {
 			// A file whose map cannot be read is not evidence that it did not
 			// change. It is noted and skipped, rather than silently counted as
 			// unchanged.
-			out.Notes = append(out.Notes, fmt.Sprintf("extent map unreadable for %s: %v", describe(entry), err))
+			unreadable = append(unreadable, fmt.Sprintf("extent map unreadable for %s: %v", describe(entry), err))
 			continue
 		}
 
-		prev, existed := oldEntries[id]
-		renamed := existed && (prev.Name != entry.Name || prev.ParentID != entry.ParentID)
+		renamed := existed && isRename(prev, entry)
 
 		switch {
 		case !existed:
@@ -236,26 +291,43 @@ func Diff(ctx context.Context, from, to vhdimap.Filesystem, changed []vhdimap.By
 		if _, ok := newEntries[id]; ok {
 			continue
 		}
+		if rule != nil {
+			if reason, detail := rule.onlyInOlder(ctx, id); reason != "" {
+				out.NotCompared = append(out.NotCompared, Uncompared{
+					Previous: prev, Reason: reason, Detail: detail,
+				})
+				continue
+			}
+		}
 		changes = append(changes, FileChange{
 			Kind: KindDeleted, Previous: prev, Confidence: base,
 		})
 	}
+	slices.Sort(unreadable)
+	out.Notes = append(out.Notes, unreadable...)
 
 	corroborate(ctx, from, to, changes, out)
 
-	sort.SliceStable(changes, func(i, j int) bool {
-		a, b := sortKey(changes[i]), sortKey(changes[j])
-		if a != b {
-			return a < b
-		}
-		return changes[i].Kind < changes[j].Kind
-	})
+	slices.SortFunc(changes, compareChanges)
+	slices.SortFunc(out.NotCompared, compareUncompared)
 
 	if opts.MaxFiles > 0 && len(changes) > opts.MaxFiles {
 		out.Notes = append(out.Notes, fmt.Sprintf(
 			"truncated to %d of %d changes by MaxFiles; this document does not list every change",
 			opts.MaxFiles, len(changes)))
 		changes = changes[:opts.MaxFiles]
+	}
+	if opts.MaxFiles > 0 && len(out.NotCompared) > opts.MaxFiles {
+		out.Notes = append(out.Notes, fmt.Sprintf(
+			"truncated to %d of %d files not compared by MaxFiles; this document does not list every one",
+			opts.MaxFiles, len(out.NotCompared)))
+		out.NotCompared = out.NotCompared[:opts.MaxFiles]
+	}
+	if opts.MaxFiles > 0 && len(out.Skipped) > opts.MaxFiles {
+		out.Notes = append(out.Notes, fmt.Sprintf(
+			"truncated to %d of %d skipped regions by MaxFiles; this document does not list every one",
+			opts.MaxFiles, len(out.Skipped)))
+		out.Skipped = out.Skipped[:opts.MaxFiles]
 	}
 
 	out.Changes = changes
@@ -292,9 +364,12 @@ func checkIdentity(ctx context.Context, from, to vhdimap.Filesystem, opts *DiffO
 // The walk reads names and identities, not extent maps, so it costs one pass
 // over the filesystem's own tables. The extent maps are read per candidate
 // afterwards, which is the expensive part and is why it is not done here.
-func inventory(ctx context.Context, fs vhdimap.Filesystem) (map[vhdimap.FileID]vhdimap.FileEntry, error) {
-	out := make(map[vhdimap.FileID]vhdimap.FileEntry)
-	err := fs.WalkFiles(ctx, func(e vhdimap.FileEntry) error {
+//
+// With allowPartial set, a filesystem that can walk past what it cannot read
+// does so, and what it skipped comes back with the entries.
+func inventory(ctx context.Context, fs vhdimap.Filesystem, allowPartial bool) (*walked, error) {
+	entries := make(map[vhdimap.FileID]vhdimap.FileEntry)
+	keep := func(e vhdimap.FileEntry) error {
 		if e.ID.IsZero() {
 			// Nothing downstream could refer to an entry with no identity, and
 			// keying several of them together under the zero ID would merge
@@ -307,13 +382,21 @@ func inventory(ctx context.Context, fs vhdimap.Filesystem) (map[vhdimap.FileID]v
 			// deletion look like it had not happened.
 			return nil
 		}
-		out[e.ID] = e
+		entries[e.ID] = e
 		return nil
-	})
-	if err != nil {
+	}
+
+	if pw, ok := fs.(vhdimap.PartialWalker); ok && allowPartial {
+		skips, err := pw.WalkFilesPartial(ctx, keep)
+		if err != nil {
+			return nil, err
+		}
+		return newWalked(entries, skips), nil
+	}
+	if err := fs.WalkFiles(ctx, keep); err != nil {
 		return nil, err
 	}
-	return out, nil
+	return newWalked(entries, nil), nil
 }
 
 // changedWithin returns which parts of a file fall inside the written ranges,
@@ -441,6 +524,42 @@ func sortKey(c FileChange) string {
 		return c.Entry.Name
 	}
 	return c.Previous.Name
+}
+
+// compareChanges orders changes by path, then kind, then identity. The two
+// loops in Diff range over maps, so anything a comparison left tied came out
+// in a different order on each run, and the same two states could produce two
+// different documents. Within one comparison an identity has one change, so
+// the order is total.
+func compareChanges(a, b FileChange) int {
+	return cmp.Or(
+		strings.Compare(sortKey(a), sortKey(b)),
+		cmp.Compare(a.Kind, b.Kind),
+		compareIDs(identityOf(a.Entry, a.Previous), identityOf(b.Entry, b.Previous)),
+	)
+}
+
+// compareUncompared orders NotCompared as compareChanges orders Changes.
+func compareUncompared(a, b Uncompared) int {
+	return cmp.Or(
+		strings.Compare(sortKey(FileChange{Entry: a.Entry, Previous: a.Previous}),
+			sortKey(FileChange{Entry: b.Entry, Previous: b.Previous})),
+		cmp.Compare(a.Reason, b.Reason),
+		compareIDs(identityOf(a.Entry, a.Previous), identityOf(b.Entry, b.Previous)),
+	)
+}
+
+// identityOf is the file a change concerns: its newer-state identity, or the
+// older one for a file the newer state lacks.
+func identityOf(entry, previous vhdimap.FileEntry) vhdimap.FileID {
+	if !entry.ID.IsZero() {
+		return entry.ID
+	}
+	return previous.ID
+}
+
+func compareIDs(a, b vhdimap.FileID) int {
+	return cmp.Or(cmp.Compare(a.Number, b.Number), cmp.Compare(a.Generation, b.Generation))
 }
 
 func describe(e vhdimap.FileEntry) string {

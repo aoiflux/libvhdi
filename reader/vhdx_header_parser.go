@@ -150,30 +150,6 @@ func (p *VHDXImageHeaderParser) ReadImageHeaderAt(offset int64) (*types.ParsedIm
 	return parsed, nil
 }
 
-// Helper functions for writing little-endian values
-func writeLE16(buf *bytes.Buffer, v uint16) {
-	buf.WriteByte(byte(v))
-	buf.WriteByte(byte(v >> 8))
-}
-
-func writeLE32(buf *bytes.Buffer, v uint32) {
-	buf.WriteByte(byte(v))
-	buf.WriteByte(byte(v >> 8))
-	buf.WriteByte(byte(v >> 16))
-	buf.WriteByte(byte(v >> 24))
-}
-
-func writeLE64(buf *bytes.Buffer, v uint64) {
-	buf.WriteByte(byte(v))
-	buf.WriteByte(byte(v >> 8))
-	buf.WriteByte(byte(v >> 16))
-	buf.WriteByte(byte(v >> 24))
-	buf.WriteByte(byte(v >> 32))
-	buf.WriteByte(byte(v >> 40))
-	buf.WriteByte(byte(v >> 48))
-	buf.WriteByte(byte(v >> 56))
-}
-
 // ============================================================================
 // VHDX REGION TABLE PARSER
 // ============================================================================
@@ -233,7 +209,7 @@ func (p *VHDXRegionTableParser) ReadRegionTableAt(offset int64) ([]types.ParsedR
 
 	// Parse entries (32 bytes each, starting at offset 16).
 	entries := make([]types.ParsedRegionTableEntry, 0, numEntries)
-	for i := uint32(0); i < numEntries; i++ {
+	for i := range numEntries {
 		base := 16 + i*32
 		if int(base)+32 > len(buf) {
 			return nil, types.Corruptf("read VHDX region table", types.FileFormatVHDX,

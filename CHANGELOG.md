@@ -24,7 +24,196 @@ link time, so it reports what was actually compiled in and cannot be wrong.
 
 ## [Unreleased]
 
-## [0.4.4] - 2026-12-18
+## [0.5.0] - 2026-12-21
+
+`change` can now compare the part of a damaged volume it can read, when asked,
+and list what it could not. By default it still refuses such a volume, and now
+does so on every filesystem it supports: the satellite modules move to aoiflux
+library releases whose walks report what they step over. `change` can be
+installed with `go get`. In the core, a reader that returns short with no error
+now fails instead of leaving stale bytes, mixed-format chains are tested end to
+end, and the deprecated `VHDXBATParser.ReadBAT` is gone. The core module still
+has no dependencies.
+
+### Added
+
+- **Partial comparison, opt-in.** `DiffOptions.AllowPartialVolume` (`-partial`
+  in `examples/changes`) compares a volume that cannot be read in full instead
+  of refusing it. Nothing is reported added, deleted or renamed because
+  something could not be read:
+  - A file found in one state only is added or deleted when the other state
+    was read whole, or when that state's filesystem looks the file up by number
+    and finds its record free or reused. Otherwise it is listed as not
+    compared, with a reason: `absence-unproven`, `unreached` (the lookup found
+    it live, somewhere the walk did not reach) or `lookup-failed`.
+  - A file whose own record could not be read is `record-unread`. A rename
+    stands only when the directory the file left was read in full in the newer
+    state and the one it entered in the older; otherwise it is
+    `rename-unproven`.
+  - The result is marked `Partial`, with `Skipped` listing each region a state
+    could not read and `NotCompared` each file left unclassified. `MaxFiles`
+    caps both lists, each with its own note.
+  - All six adapters implement it. ext, XFS and NTFS look files up by number
+    (`Capabilities.DirectLookup`); FAT, exFAT and HFS+ cannot, so there a file
+    found in one state only is not compared whenever the other state is
+    partial. HFS+ is left out of direct lookup on purpose: libhfs warns that a
+    search by CNID can miss a file behind a damaged key.
+- **`vhdimap`: the contract for it, all optional.** `PartialWalker`,
+  `WalkSkip`, `Capabilities.DirectLookup` and `ErrFileNotFound`. A
+  `Filesystem` that implements none of them works as before.
+- **Reports: `partial`, `skipped` and `not_compared`** on a changed volume, and
+  a `change_volume_partial` warning on the document. A volume compared whole
+  carries none of the new keys, so `SchemaVersion` stays 1.
+- **`change` can be installed.** `go get github.com/aoiflux/libvhdi/change`
+  failed outside this repository: the module required libvhdi v0.0.0, which
+  was never tagged, and Go ignores a dependency's `replace` lines. The
+  satellites now require v0.5.0, and CI refuses a v0.0.0 requirement.
+
+### Changed
+
+- **The satellite modules use the current aoiflux library releases.** `change`
+  and `examples/changes` move to libext v0.5.1, libfat v0.4.0, libhfs v0.4.1,
+  libntfs v0.4.0, libxfat v1.5.0 and libxfs v0.5.0, from libext v0.4.2, libfat
+  v0.3.5, libhfs v0.3.2, libntfs v0.3.6, libxfat v1.4.2 and libxfs v0.4.1.
+  `examples/offsets` moves to libext v0.5.1. libtable v0.2.4 was current.
+  libntfs, libext, libhfs and libxfs add a way for a walk to report what it
+  stepped over; libfat and libxfat report two losses they used to keep quiet.
+  libext v0.5.0 and libhfs v0.4.0 are passed over: the Go module proxy serves
+  them from earlier commits than their tags now name.
+- **Every adapter's default walk is whole or fails.** v0.4.3 made this true
+  for FAT, exFAT and a damaged NTFS `$MFT` run list. The rest stepped over
+  damage in silence, so the files in it read as deleted or created:
+  - **ext** now also refuses an entry whose inode cannot be read, a listing a
+    malformed record would end early, and a directory nested past libext's
+    depth cap. `StopOnReadError` moves from the volume to the default walk,
+    because libext applies a volume's setting to every walk on it, the partial
+    one included.
+  - **XFS** walks with `Strict`: an inode that will not open, or a directory
+    that will not list in full, fails the walk. The adapter used to call
+    `WalkRoot`, which discards the list of what it skipped.
+  - **HFS+** fails at the first catalog record, node or leaf it cannot
+    deliver. libhfs v0.4.1 walks this way by default; the adapter says so
+    itself rather than rest on that.
+  - **NTFS** fails at the first live MFT record it cannot deliver whole: one
+    that will not read or parse, lies past the `$MFT`'s runs, or has lost an
+    extension record or its `$STANDARD_INFORMATION`. Live is the `$MFT`
+    `$BITMAP`'s word, so free space that does not parse is not damage.
+  - **FAT and exFAT** already refused every skip reason but a revisit, so they
+    refuse the two new ones too: a directory whose cluster chain ends early
+    (`truncated-listing`, libfat) and a live entry set that cannot be assembled
+    into an entry (`entry-set-dropped`, libxfat).
+- **`FileByID` asks the allocation map.** NTFS consults the `$MFT` `$BITMAP`:
+  a free record that still parses is returned marked `Deleted`, and one that
+  does not is `ErrFileNotFound`. ext reads the inode's state from libext, so
+  `Deleted` means libext reports it free; a slot never written is
+  `ErrFileNotFound`. XFS returns `ErrFileNotFound` for an inode number with no
+  inode behind it.
+
+### Breaking
+
+- **`bat.VHDXBATParser.ReadBAT` is removed**, deprecated since 0.4.2. It read
+  the entry count for a non-differencing disk whatever the disk type, which
+  loses the last chunk's sector bitmap on some differencing disks. Use
+  `ReadBATForDiskType`; [MIGRATION.md](docs/MIGRATION.md) shows the one-line
+  change. `bat.VHDBATParser.ReadBAT` is a different method and stays.
+- **FAT12 and FAT16 root entries have new `file_number` values** in `change`
+  reports (see Fixed), so they do not match reports from earlier versions.
+- **`change` refuses damaged ext, XFS, HFS+ and NTFS volumes it used to
+  compare in part** (see Changed). Set `AllowPartialVolume` to compare them.
+
+### Fixed
+
+- **A reader that returns short with no error now fails the read.**
+  `io.ReaderAt` requires a short read to say why, and libvhdi mostly checked
+  the error alone. On a differencing VHDX, a reader that broke the contract got
+  wrong data through with no error in two places: a short read of a written run
+  in a state-7 block returned whatever the buffer held, and a short read of a
+  sector bitmap left written sectors marked absent, so they were read from the
+  parent. Every read from the reader passed to `Open`, `OpenVHD`, `OpenVHDX` or
+  a `ParentResolver` now goes through a guard that turns a short count with a
+  nil error into an error wrapping `io.ErrUnexpectedEOF`. Size and path
+  detection still see the reader itself, because they look for its methods.
+- **An ext volume that does not start at byte 0 of the disk is opened.** It
+  never was: every one was refused as "invalid ext superblock", so on a
+  partitioned disk `change` compared no ext volume at all and said so only in
+  a `change_volume` warning. libext adds `Options.BaseOffset` to the offsets it
+  reports but reads from the start of its reader, and the adapter handed it
+  the whole disk, so it looked for the superblock 1024 bytes into the disk.
+  The adapter now hands libext the volume. On a frozen Ubuntu checkpoint the
+  ext4 root, refused by 0.4.4, now reports 482,118 changed files.
+- **The first entry of a FAT12 or FAT16 root directory was left out of the
+  comparison.** The fixed root has no cluster, and libfat names it 0, so its
+  first entry packed to the zero identity, which `change` treats as no
+  identity. Root entries are now numbered as if the root were cluster 1, which
+  the format reserves. Their `file_number` values change.
+- **An NTFS file whose parent chain cannot be followed no longer reads as
+  renamed.** libntfs files it under `$ORPHAN` by record number, and the adapter
+  took that number as the file's name. The name now comes from the record.
+- **An NTFS file that outgrew its MFT record was also reported as a second
+  file.** Once a file's attributes no longer fit its record, NTFS moves some
+  into an extension record. libntfs walks every record that parses, extension
+  records included, and the adapter took each for a file of its own: at
+  `/$ORPHAN/<record>` when it held no name, or at one of the file's hard-link
+  names when it held a `$FILE_NAME`, as heavily linked Windows files do. The
+  file itself was reported too, and already maps those clusters. The adapter
+  now passes over extension records, and `FileByID` and `ExtentsForFile` return
+  `ErrFileNotFound` for one. On a frozen Windows 10 checkpoint, 0.4.4 reported
+  15,389 such records as added, deleted, modified or renamed, 4,835 of them
+  under `$ORPHAN`. Each was read back from the volume and is an extension
+  record, and every other entry in the report is unchanged.
+- **An NTFS stream that cannot be mapped in full fails `ExtentsForFile`.** The
+  adapter dropped such a stream and returned the rest of the file's map, so a
+  write to the part it could not place read as no change. `Diff` now leaves the
+  file out with an "extent map unreadable" note.
+- **Two comparisons of the same states could produce different documents.**
+  Changes were sorted by path and kind, and the loops that find them range over
+  maps, so changes tied on both came out in a different order on each run, and
+  `MaxFiles` could keep a different subset. Identity now breaks the tie, and
+  `NotCompared` is ordered the same way. The "extent map unreadable" notes,
+  also written in map order, are sorted.
+
+### Tests
+
+- **Short reads** (`reader/shortread_test.go`): a test reader returns half of
+  any read touching a chosen range, with no error. Reads of a dynamic VHD
+  payload, a fully present VHDX block, a state-7 run, a sector bitmap and a
+  parent, and opens past a short VHDX metadata region, VHD dynamic header or
+  format signature, must all fail with `io.ErrUnexpectedEOF`. The state-7 run
+  and the sector bitmap returned wrong data with no error on 0.4.4.
+- **Mixed-format chains** (`reader/mixedchain_test.go`): a VHDX child over a
+  VHD parent at 512- and 4096-byte sectors, and a VHD child over a VHDX parent,
+  checked against a per-sector model for bytes, extents, the file each extent
+  names and the child's changed ranges. A VHDX child naming the wrong VHD
+  parent is refused with `ErrParentMismatch`. All passed on 0.4.4 code.
+- **Partial comparison, engine** (`change/partial_test.go`): each branch of
+  the rule against a fake filesystem with skips, record runs and a
+  free/reused/live record table, plus cancellation, `MaxFiles`, directories
+  left out, and default mode refusing what partial mode compares.
+  `FuzzPartialComparisonNeverMisclassifies` checks random inventories and
+  skips against a model that knows the true file sets: nothing may be called
+  added, deleted or renamed against it.
+- **Partial comparison, end to end.** A FAT12 floppy with an unreadable
+  directory, a hand-built 1 MiB exFAT volume (boot, up-case and entry-set
+  checksums by the specification) with an unreadable directory and an entry set
+  that will not assemble, and an NTFS volume with a damaged in-use record. Each
+  is refused by default, and compared in part with its skips and uncompared
+  files listed. ext, XFS and HFS+ test the mapping from library skips and
+  inode states to the contract.
+- **Regressions.** Each fails on the code it fixes:
+  `TestFirstRootRecordHasAnIdentity` (FAT), `TestOpenReadsTheVolumeAtItsBase`
+  (ext), and for NTFS `TestOrphanKeepsItsOwnName`,
+  `TestAnExtensionRecordIsNotAFile`,
+  `TestExtentsForFileReportsAStreamItCannotMap` and
+  `TestAGrownFileIsModifiedAndNothingElse`, which compares a hand-built volume
+  before and after a file's `$DATA` moves into an extension record. In
+  `change`, `TestChangesSharingAPathAreOrderedByIdentity`,
+  `TestPartialUncomparedSharingAPathAreOrderedByIdentity` and
+  `TestUnreadableExtentMapNotesAreOrdered` compare five runs. Each adapter's
+  `TestDefaultWalkIsStrict` pins the option that keeps its default walk whole.
+- **Reports.** A partial volume carries `partial`, `skipped` and
+  `not_compared`, and a volume compared whole serialises exactly as before.
+
+## [0.4.4] - 2026-12-19
 
 A PARTIALLY_PRESENT VHDX block, the kind most of a Hyper-V checkpoint is made
 of, is now read one run of written sectors at a time instead of one sector at a
@@ -917,7 +1106,8 @@ the data stream, guarded by `TestFixedVHD_ReadAtDoesNotLeakFooter`.
 Initial release. VHD and VHDX parsing, fixed and dynamic disks, checksum
 verification.
 
-[Unreleased]: https://github.com/aoiflux/libvhdi/compare/v0.4.4...HEAD
+[Unreleased]: https://github.com/aoiflux/libvhdi/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/aoiflux/libvhdi/compare/v0.4.4...v0.5.0
 [0.4.4]: https://github.com/aoiflux/libvhdi/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/aoiflux/libvhdi/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/aoiflux/libvhdi/compare/v0.4.1...v0.4.2

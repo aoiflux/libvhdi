@@ -42,7 +42,10 @@ type Volume struct {
 	base int64
 }
 
-var _ vhdimap.Filesystem = (*Volume)(nil)
+var (
+	_ vhdimap.Filesystem    = (*Volume)(nil)
+	_ vhdimap.PartialWalker = (*Volume)(nil)
+)
 
 // Open reads the HFS+ volume that begins at base within r.
 //
@@ -85,7 +88,10 @@ func (vol *Volume) Capabilities() vhdimap.Capabilities {
 		RecordsChanged:  c.AttrModTimes,
 		HasNamedStreams: false,
 		HasJournal:      c.Journaled,
-		BaseOffset:      vol.base,
+		// DirectLookup stays off: FileByID searches the catalog by key, and on a
+		// damaged volume a record can sit behind keys that cannot be read, so a
+		// miss there proves nothing.
+		BaseOffset: vol.base,
 	}
 }
 
@@ -105,13 +111,78 @@ func (vol *Volume) VolumeIdentity(ctx context.Context) (string, error) {
 	return fmt.Sprintf("hfs-id:%08x%08x", id.High, id.Low), nil
 }
 
-// WalkFiles calls fn for every catalog record that names a file or directory.
+// strictWalkOptions makes a catalog walk fail at the first record, node or leaf
+// it cannot deliver, so a lost record never reads as a deleted file. libhfs
+// walks this way by default from v0.4.1; saying so here keeps it from resting
+// on a library default.
+func strictWalkOptions() libhfs.WalkOptions {
+	return libhfs.WalkOptions{StopOnReadError: true}
+}
+
+// WalkFiles calls fn for every catalog record that names a file or directory,
+// or fails; see strictWalkOptions.
 //
 // Thread records are skipped. They exist so a CNID can be resolved back to a
 // name and are not files in their own right, so reporting them would add an
 // entry per real entry, each with the same identity as the thing it describes.
 func (vol *Volume) WalkFiles(ctx context.Context, fn func(vhdimap.FileEntry) error) error {
-	err := vol.v.WalkPathsContext(ctx, func(path string, rec libhfs.CatalogRecord) error {
+	return vol.walk(ctx, strictWalkOptions(), fn)
+}
+
+// WalkFilesPartial is WalkFiles for a volume that may be damaged: what libhfs
+// cannot deliver is returned as skips rather than failing the walk.
+func (vol *Volume) WalkFilesPartial(ctx context.Context, fn func(vhdimap.FileEntry) error) ([]vhdimap.WalkSkip, error) {
+	var skips []vhdimap.WalkSkip
+	opts := libhfs.WalkOptions{OnSkip: func(path string, at libhfs.SkipLocation, reason libhfs.SkipReason, err error) error {
+		if s, ok := skipOf(path, at, reason, err); ok {
+			skips = append(skips, s)
+		}
+		return nil
+	}}
+	if err := vol.walk(ctx, opts, fn); err != nil {
+		return nil, err
+	}
+	return skips, nil
+}
+
+// skipOf turns an omission libhfs reports into a vhdimap.WalkSkip. A revisit,
+// a broken link and an orphan lose nothing: libhfs delivers what they concern.
+// Every other reason is a loss, one a later libhfs adds included.
+//
+// libhfs cannot always say which record a loss cost, only between which
+// parents' keys it fell. When those bracket one catalog parent, the loss names
+// that directory, which is what its entries carry as their parent. A wider
+// bracket, or a fault in another tree, where the bracket names the file that
+// owns the records rather than a parent, names no directory.
+func skipOf(path string, at libhfs.SkipLocation, reason libhfs.SkipReason, err error) (vhdimap.WalkSkip, bool) {
+	switch reason {
+	case libhfs.SkipRevisit, libhfs.SkipBrokenLink, libhfs.SkipOrphan:
+		return vhdimap.WalkSkip{}, false
+	}
+	s := vhdimap.WalkSkip{Path: path, Reason: string(reason), Detail: locationOf(at)}
+	if err != nil {
+		s.Detail += ": " + err.Error()
+	}
+	if at.Tree == libhfs.CatalogBTree && at.ParentLow != 0 && at.ParentLow == at.ParentHigh {
+		s.ID = vhdimap.FileID{Number: uint64(at.ParentLow)}
+	}
+	return s, true
+}
+
+// locationOf names where in the volume a fault sits, for a reader of a report.
+func locationOf(at libhfs.SkipLocation) string {
+	if at.Tree == libhfs.NoBTree {
+		return fmt.Sprintf("allocation block %d", at.Block)
+	}
+	where := fmt.Sprintf("%s node %d", at.Tree, at.Node)
+	if at.Record >= 0 {
+		where += fmt.Sprintf(" record %d", at.Record)
+	}
+	return where
+}
+
+func (vol *Volume) walk(ctx context.Context, opts libhfs.WalkOptions, fn func(vhdimap.FileEntry) error) error {
+	err := vol.v.WalkPathsWithOptions(ctx, opts, func(path string, rec libhfs.CatalogRecord) error {
 		if rec.Type != libhfs.CatalogRecordFile && rec.Type != libhfs.CatalogRecordFolder {
 			return nil
 		}

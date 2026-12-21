@@ -231,8 +231,9 @@ func (d *VirtualDisk) rawExtents(virtualOffset, length int64, chainIndex int) ([
 func (d *VirtualDisk) plainBlockExtent(blockIndex uint32, at, offsetInBlock, span int64, chainIndex int) ([]Extent, error) {
 	// A PARTIALLY_PRESENT VHDX block is written per sector, so a single verdict
 	// for the whole span describes only its first sector. The differencing path
-	// already splits per sector via the resolver; this one has to do it too, or
-	// the unwritten sectors of a partly-written block are reported as mapped.
+	// already splits it by the sector bitmap via the resolver; this one has to
+	// do it too, or the unwritten sectors of a partly-written block are reported
+	// as mapped.
 	if d.format == types.FileFormatVHDX && d.childBATvhdx != nil &&
 		blockIndex < d.childBATvhdx.NumberOfEntries &&
 		d.childBATvhdx.Entries[blockIndex].BlockState == types.BlockStatePartiallyAllocated {

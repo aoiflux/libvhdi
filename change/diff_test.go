@@ -5,6 +5,7 @@ package change_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/aoiflux/libvhdi/change"
@@ -349,6 +350,39 @@ func TestAnUnreadableExtentMapIsNotedRatherThanTreatedAsUnchanged(t *testing.T) 
 	}
 }
 
+// TestUnreadableExtentMapNotesAreOrdered: the notes were written while ranging
+// over a map, so two runs of one comparison could list them differently.
+func TestUnreadableExtentMapNotesAreOrdered(t *testing.T) {
+	from := newFake("ext4", vol)
+	to := newFake("ext4", vol)
+	to.extentErr = map[vhdimap.FileID]error{}
+	for i := range int64(sharedPathFiles) {
+		n := uint64(100 + i)
+		path := fmt.Sprintf("/f%d", i)
+		from.add(n, 1, path, 2, (10+i)*blk, blk)
+		to.add(n, 1, path, 2, (10+i)*blk, blk)
+		to.extentErr[vhdimap.FileID{Number: n, Generation: 1}] = errors.New("extent tree is corrupt")
+	}
+
+	for run := range 5 {
+		d := diff(t, from, to, []vhdimap.ByteRange{r(0, 100*blk)}, nil)
+		var got []string
+		for _, n := range d.Notes {
+			if contains(n, "extent map unreadable") {
+				got = append(got, n)
+			}
+		}
+		if len(got) != sharedPathFiles {
+			t.Fatalf("got %d unreadable-map notes, want %d: %q", len(got), sharedPathFiles, d.Notes)
+		}
+		for i, n := range got {
+			if want := fmt.Sprintf("/f%d", i); !contains(n, want) {
+				t.Fatalf("run %d: note %d is %q, want the one for %s", run, i, n, want)
+			}
+		}
+	}
+}
+
 func TestNothingWrittenReportsNoChangesAndSaysSo(t *testing.T) {
 	from := newFake("ext4", vol).add(110, 1, "/f", 2, blk, blk)
 	to := newFake("ext4", vol).add(110, 1, "/f", 2, blk, blk)
@@ -379,7 +413,7 @@ func TestSkipDirectoriesLeavesDirectoriesOut(t *testing.T) {
 
 func TestMaxFilesTruncatesAndSaysThatItDid(t *testing.T) {
 	from, to := newFake("ext4", vol), newFake("ext4", vol)
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		n := uint64(200 + i)
 		off := int64(1000+i) * blk
 		from.add(n, 1, "/f"+string(rune('a'+i)), 2, off, blk)
@@ -412,6 +446,35 @@ func TestCancellationStopsTheDiff(t *testing.T) {
 
 	if _, err := change.Diff(ctx, from, to, []vhdimap.ByteRange{r(blk, blk)}, nil); err == nil {
 		t.Fatal("Diff returned nil error on a cancelled context")
+	}
+}
+
+// sharedPathFiles is how many files the ordering tests give one path. Map order
+// decided their order, and with eight the chance of a random order passing is
+// one in 40,320 per run.
+const sharedPathFiles = 8
+
+// TestChangesSharingAPathAreOrderedByIdentity: two files can carry one path, a
+// file deleted and another created in its place or a record the walk reached
+// twice. Their order came from map iteration, so the same comparison could write
+// a different document on each run. It must be by identity.
+func TestChangesSharingAPathAreOrderedByIdentity(t *testing.T) {
+	from := newFake("ntfs", vol)
+	to := newFake("ntfs", vol)
+	for i := range int64(sharedPathFiles) {
+		to.add(uint64(100+i), 1, "/same.txt", 2, (10+i)*blk, blk)
+	}
+
+	for run := range 5 {
+		d := diff(t, from, to, []vhdimap.ByteRange{r(0, 100*blk)}, nil)
+		if len(d.Changes) != sharedPathFiles {
+			t.Fatalf("got %d changes, want %d: %s", len(d.Changes), sharedPathFiles, summarise(d))
+		}
+		for i, c := range d.Changes {
+			if want := uint64(100 + i); c.Entry.ID.Number != want {
+				t.Fatalf("run %d: change %d is file %d, want %d", run, i, c.Entry.ID.Number, want)
+			}
+		}
 	}
 }
 

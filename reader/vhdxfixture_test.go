@@ -112,6 +112,10 @@ type vhdxParams struct {
 	// image that records no parent identity.
 	parentLinkage string
 
+	// parentPath is the relative_path locator value. Empty writes
+	// "parent.vhdx"; a chain whose parent is a VHD names "parent.vhd".
+	parentPath string
+
 	// virtualDiskID is the Virtual Disk Identifier metadata item. Real images
 	// give every disk its own, so a chain fixture must too: sharing one makes
 	// distinct disks indistinguishable to anything keyed on identity. The zero
@@ -359,7 +363,11 @@ func writeVHDXMetadataRegion(img []byte, metaOff int, p vhdxParams) {
 	copy(img[metaOff+offDiskID:metaOff+offDiskID+16], diskID[:])
 
 	if p.hasParent {
-		pairs := [][2]string{{"relative_path", "parent.vhdx"}}
+		parentPath := p.parentPath
+		if parentPath == "" {
+			parentPath = "parent.vhdx"
+		}
+		pairs := [][2]string{{"relative_path", parentPath}}
 		if p.parentLinkage != "" {
 			pairs = append(pairs, [2]string{"parent_linkage", p.parentLinkage})
 		}

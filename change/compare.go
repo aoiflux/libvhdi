@@ -84,6 +84,7 @@ func Compare(ctx context.Context, leaf *libvhdi.Disk, sinceChainIndex int, opts 
 	for _, n := range notes {
 		doc.Warnings = append(doc.Warnings, report.Warning{Kind: "change_volume", Message: n})
 	}
+	doc.Warnings = append(doc.Warnings, partialWarnings(volumes)...)
 	if len(volumes) > 0 {
 		doc.Tier = tierOf(volumes)
 	}
@@ -216,6 +217,21 @@ func toReport(v *Volume, diff *VolumeDiff) report.ChangedVolume {
 		out.Notes = append(out.Notes, "partition: "+v.PartitionName)
 	}
 
+	out.Partial = diff.Partial
+	for _, s := range diff.Skipped {
+		out.Skipped = append(out.Skipped, report.SkippedRegion{
+			State:      string(s.State),
+			Path:       s.Path,
+			FileNumber: s.ID.Number,
+			Records:    s.Records,
+			Reason:     s.Reason,
+			Detail:     s.Detail,
+		})
+	}
+	for _, u := range diff.NotCompared {
+		out.NotCompared = append(out.NotCompared, uncomparedFile(u))
+	}
+
 	for _, c := range diff.Changes {
 		entry := c.Entry
 		if entry.ID.IsZero() {
@@ -246,6 +262,55 @@ func toReport(v *Volume, diff *VolumeDiff) report.ChangedVolume {
 			})
 		}
 		out.Files = append(out.Files, f)
+	}
+	return out
+}
+
+func uncomparedFile(u Uncompared) report.UncomparedFile {
+	entry, foundIn := u.Entry, "newer"
+	switch {
+	case u.Entry.ID.IsZero():
+		entry, foundIn = u.Previous, "older"
+	case !u.Previous.ID.IsZero():
+		foundIn = "both"
+	}
+	f := report.UncomparedFile{
+		Path:       pathOf(entry),
+		FoundIn:    foundIn,
+		FileNumber: entry.ID.Number,
+		Generation: entry.ID.Generation,
+		Size:       entry.Size,
+		Reason:     string(u.Reason),
+		Detail:     u.Detail,
+	}
+	if foundIn == "both" {
+		if prev := pathOf(u.Previous); prev != f.Path {
+			f.PreviousPath = prev
+		}
+	}
+	return f
+}
+
+func pathOf(e vhdimap.FileEntry) string {
+	if e.Path != "" {
+		return e.Path
+	}
+	return e.Name
+}
+
+// partialWarnings flags every volume compared in part, so a consumer scanning
+// the document's warnings by kind sees it without reading each volume.
+func partialWarnings(volumes []report.ChangedVolume) []report.Warning {
+	var out []report.Warning
+	for _, v := range volumes {
+		if !v.Partial {
+			continue
+		}
+		out = append(out, report.Warning{
+			Kind: "change_volume_partial",
+			Message: fmt.Sprintf("%s volume at offset %d was compared in part; it lists %d skipped regions "+
+				"and %d files not compared", v.Filesystem, v.BaseOffset, len(v.Skipped), len(v.NotCompared)),
+		})
 	}
 	return out
 }

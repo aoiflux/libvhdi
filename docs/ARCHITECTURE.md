@@ -123,6 +123,9 @@ Optional capabilities are **separate interfaces** rather than methods returning
 assertion can see, instead of a runtime surprise. A parser implementing only
 `Filesystem` gives a working if less precise result; one that also implements
 `Journal` gives a better one; neither lies about what it can do.
+`PartialWalker` follows the same rule: a parser that can walk past damage and
+name what it stepped over says so by implementing it, and one that cannot is
+compared whole or refused.
 
 The package's tests implement the whole contract over a map. That is the real
 test of the design: if only a disk-backed parser could satisfy these interfaces,

@@ -47,7 +47,7 @@ func fixedVHD(t *testing.T, payload []byte) []byte {
 		f[off], f[off+1], f[off+2], f[off+3] = byte(v>>24), byte(v>>16), byte(v>>8), byte(v)
 	}
 	be64 := func(off int, v uint64) {
-		for i := 0; i < 8; i++ {
+		for i := range 8 {
 			f[off+i] = byte(v >> (56 - 8*i))
 		}
 	}
@@ -484,6 +484,40 @@ func TestChangeReportAtTheBlockTierOmitsVolumes(t *testing.T) {
 	}
 	if got, _ := doc["tier"].(string); got != "block" {
 		t.Errorf("encoded tier = %q, want %q", got, "block")
+	}
+}
+
+// TestAPartialVolumeIsMarkedAndAWholeOneUnchanged. Partial comparison added
+// three keys to a volume. A volume compared whole must encode exactly as before,
+// so a consumer written against the earlier schema sees no difference; one
+// compared in part must say so in a key that cannot be overlooked.
+func TestAPartialVolumeIsMarkedAndAWholeOneUnchanged(t *testing.T) {
+	whole := report.ChangedVolume{Filesystem: "ext4", BaseOffset: 1 << 20, Files: []report.ChangedFile{}}
+	encoded, err := json.Marshal(whole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"filesystem":"ext4","base_offset":1048576,"files":[]}`; string(encoded) != want {
+		t.Errorf("whole volume encodes as %s, want %s", encoded, want)
+	}
+
+	part := whole
+	part.Partial = true
+	part.Skipped = []report.SkippedRegion{{State: "older", Path: "/data", FileNumber: 12, Reason: "read-error"}}
+	part.NotCompared = []report.UncomparedFile{{Path: "/new", FoundIn: "newer", FileNumber: 20, Reason: "absence-unproven"}}
+
+	doc := roundTrip(t, part)
+	if got, _ := doc["partial"].(bool); !got {
+		t.Errorf("partial = %v, want true", doc["partial"])
+	}
+	for _, key := range []string{"skipped", "not_compared"} {
+		if list, _ := doc[key].([]any); len(list) != 1 {
+			t.Errorf("%s = %v, want one item", key, doc[key])
+		}
+	}
+	region, _ := doc["skipped"].([]any)
+	if first, _ := region[0].(map[string]any); first["state"] != "older" || first["reason"] != "read-error" {
+		t.Errorf("skipped[0] = %v, want state and reason", first)
 	}
 }
 

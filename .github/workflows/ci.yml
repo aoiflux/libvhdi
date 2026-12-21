@@ -163,6 +163,22 @@ jobs:
       - name: Test with the race detector
         run: go test -race ./...
 
+      # Go ignores a dependency's replace lines, so the replace that points each
+      # satellite at this tree helps only builds inside the repository. A user's
+      # `go get github.com/aoiflux/libvhdi/change` resolves the requirement as
+      # written, and v0.0.0 was never tagged, so it failed until v0.5.0.
+      - name: Satellites require released versions
+        run: |
+          set -euo pipefail
+          for module in change examples/offsets examples/changes; do
+            unreleased=$(cd "${module}" && go mod edit -json \
+              | jq -r '.Require[] | select(.Path | test("^github.com/aoiflux/libvhdi(/|$)")) | select(.Version == "v0.0.0") | .Path')
+            if [ -n "${unreleased}" ]; then
+              echo "::error::${module}/go.mod requires an untagged v0.0.0 of: ${unreleased}"
+              exit 1
+            fi
+          done
+
       # Satellite modules have their own go.mod precisely so their dependencies
       # stay out of the core, which also means `go build ./...` at the root does
       # not cover them and nothing else would notice them breaking. gofmt is not

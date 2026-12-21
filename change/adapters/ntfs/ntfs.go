@@ -29,8 +29,9 @@ type Volume struct {
 }
 
 var (
-	_ vhdimap.Filesystem = (*Volume)(nil)
-	_ vhdimap.Journal    = (*Volume)(nil)
+	_ vhdimap.Filesystem    = (*Volume)(nil)
+	_ vhdimap.Journal       = (*Volume)(nil)
+	_ vhdimap.PartialWalker = (*Volume)(nil)
 )
 
 // Open reads the NTFS volume that begins at base within r.
@@ -87,6 +88,9 @@ func (vol *Volume) Capabilities() vhdimap.Capabilities {
 		HasNamedStreams: c.AlternateDataStreams,
 		HasJournal:      c.ChangeJournal,
 		BaseOffset:      vol.base,
+		// FileByID reads the record by number and the $MFT $BITMAP says
+		// whether it is live, so neither depends on a walk reaching it.
+		DirectLookup: true,
 	}
 }
 
@@ -98,7 +102,17 @@ func (vol *Volume) VolumeIdentity(ctx context.Context) (string, error) {
 	return "ntfs-serial:" + strconv.FormatUint(vol.v.VolumeSerialNumber(), 16), nil
 }
 
-// WalkFiles calls fn for every MFT record that parses.
+// strictWalkConfig makes a walk fail at the first live MFT record it cannot
+// deliver whole: one that will not read or parse, lies past the $MFT's runs, or
+// has lost an extension record or its $STANDARD_INFORMATION. Live is the $MFT
+// $BITMAP's word, so free space that does not parse is not damage. Without it
+// libntfs passes over such a record in silence, and the file reads as deleted.
+func strictWalkConfig() libntfs.WalkConfig {
+	return libntfs.WalkConfig{StopOnReadError: true}
+}
+
+// WalkFiles calls fn for every MFT record that parses and holds a file, or
+// fails; see strictWalkConfig.
 //
 // One entry is reported per file, never one per data stream. A change confined
 // to an alternate data stream is reported as a change to the file that owns it,
@@ -106,7 +120,53 @@ func (vol *Volume) VolumeIdentity(ctx context.Context) (string, error) {
 // identity of its own. Capabilities.HasNamedStreams says such streams exist, so
 // a consumer can qualify that attribution rather than be misled by it.
 func (vol *Volume) WalkFiles(ctx context.Context, fn func(vhdimap.FileEntry) error) error {
-	err := vol.v.WalkFiles(ctx, libntfs.WalkConfig{}, func(path string, parentRef uint64, parentSeq uint16, e *libntfs.MFTEntry) error {
+	return vol.walk(ctx, strictWalkConfig(), fn)
+}
+
+// WalkFilesPartial is WalkFiles for a volume that may be damaged. A live record
+// libntfs cannot deliver whole is returned as a skip instead of failing the
+// walk, consecutive records with the same reason as one run. A record that has
+// lost part of itself, such as one of its extension records, is delivered as
+// well.
+func (vol *Volume) WalkFilesPartial(ctx context.Context, fn func(vhdimap.FileEntry) error) ([]vhdimap.WalkSkip, error) {
+	var runs skipRuns
+	cfg := libntfs.WalkConfig{OnSkip: func(path string, entryNum uint64, reason libntfs.SkipReason, err error) error {
+		runs.add(path, entryNum, string(reason), err)
+		return nil
+	}}
+	if err := vol.walk(ctx, cfg, fn); err != nil {
+		return nil, err
+	}
+	return runs.skips, nil
+}
+
+// skipRuns gathers the records a walk could not deliver. libntfs reports them
+// one at a time and in record order, and a damaged cluster costs several
+// neighbours, so merging them keeps a report readable.
+type skipRuns struct{ skips []vhdimap.WalkSkip }
+
+func (s *skipRuns) add(path string, entryNum uint64, reason string, err error) {
+	if n := len(s.skips); n > 0 && path == "" {
+		last := &s.skips[n-1]
+		if last.Path == "" && last.Reason == reason && last.ID.Number+last.Records == entryNum {
+			last.Records++
+			return
+		}
+	}
+	skip := vhdimap.WalkSkip{Path: path, ID: vhdimap.FileID{Number: entryNum}, Records: 1, Reason: reason}
+	if err != nil {
+		skip.Detail = err.Error()
+	}
+	s.skips = append(s.skips, skip)
+}
+
+// walk delivers every record cfg lets through as an entry, except extension
+// records.
+func (vol *Volume) walk(ctx context.Context, cfg libntfs.WalkConfig, fn func(vhdimap.FileEntry) error) error {
+	err := vol.v.WalkFiles(ctx, cfg, func(path string, parentRef uint64, parentSeq uint16, e *libntfs.MFTEntry) error {
+		if isExtensionRecord(e) {
+			return nil
+		}
 		entry := vhdimap.FileEntry{
 			ID: vhdimap.FileID{
 				Number:     uint64(e.RecordNumber),
@@ -127,7 +187,11 @@ func (vol *Volume) WalkFiles(ctx context.Context, fn func(vhdimap.FileEntry) err
 		// record whose clusters changed is evidence, and silence about it is
 		// indistinguishable from it not having changed.
 		if fname, err := e.GetFileName(); err == nil && fname != nil {
-			if entry.Name == "" {
+			// A file whose parent chain cannot be followed is filed under
+			// OrphanDir by record number, which is not its name. Taking that as
+			// the name would read as a rename whenever the parent was readable in
+			// the other state.
+			if entry.Name == "" || isOrphanPath(path) {
 				entry.Name = fname.Name
 			}
 			entry.Size = int64(fname.RealSize)
@@ -154,13 +218,30 @@ func (vol *Volume) WalkFiles(ctx context.Context, fn func(vhdimap.FileEntry) err
 // a different file in the same slot, and returning it is the precise mistake
 // the reuse counter exists to prevent, so that case is ErrIdentityReused rather
 // than a successful lookup of the wrong file.
+//
+// The $MFT $BITMAP decides whether the record is live, as it does for a walk.
+// A free record that still parses is returned marked Deleted, which is what a
+// deleted file's leftover record is; one that does not parse is
+// vhdimap.ErrFileNotFound, because a free slot holds no file whatever its bytes
+// say. A live record that does not parse is an error of its own: the file may
+// well be there.
 func (vol *Volume) FileByID(ctx context.Context, id vhdimap.FileID) (vhdimap.FileEntry, error) {
 	if err := ctx.Err(); err != nil {
 		return vhdimap.FileEntry{}, err
 	}
-	e, err := vol.v.GetMFTEntry(id.Number)
+	inUse, err := vol.v.MFTRecordInUse(id.Number)
 	if err != nil {
 		return vhdimap.FileEntry{}, fmt.Errorf("ntfs: entry %d: %w", id.Number, err)
+	}
+	e, err := vol.v.GetMFTEntry(id.Number)
+	if err != nil {
+		if !inUse {
+			return vhdimap.FileEntry{}, fmt.Errorf("ntfs: entry %d is free: %w", id.Number, vhdimap.ErrFileNotFound)
+		}
+		return vhdimap.FileEntry{}, fmt.Errorf("ntfs: entry %d: %w", id.Number, err)
+	}
+	if isExtensionRecord(e) {
+		return vhdimap.FileEntry{}, extensionRecordError(id.Number, e)
 	}
 	if uint64(e.SequenceNum) != id.Generation {
 		return vhdimap.FileEntry{}, fmt.Errorf("ntfs: entry %d has sequence %d, want %d: %w",
@@ -170,14 +251,14 @@ func (vol *Volume) FileByID(ctx context.Context, id vhdimap.FileID) (vhdimap.Fil
 	entry := vhdimap.FileEntry{
 		ID:      id,
 		IsDir:   e.IsDirectory(),
-		Deleted: !e.IsInUse(),
+		Deleted: !inUse || !e.IsInUse(),
 	}
 	if p, err := vol.v.PathFor(id.Number); err == nil {
 		entry.Path = p
 		entry.Name = baseName(p)
 	}
 	if fname, err := e.GetFileName(); err == nil && fname != nil {
-		if entry.Name == "" {
+		if entry.Name == "" || isOrphanPath(entry.Path) {
 			entry.Name = fname.Name
 		}
 		entry.Size = int64(fname.RealSize)
@@ -207,6 +288,10 @@ func (vol *Volume) FileByID(ctx context.Context, id vhdimap.FileID) (vhdimap.Fil
 // no range. Its bytes sit in the MFT's clusters, which any other record in the
 // same cluster also occupies, so reporting them would attribute one file's
 // change to every file that happens to share the cluster.
+//
+// A stream that cannot be mapped in full fails the call. The part it could not
+// place may be the part that changed, and a map without it would call the file
+// unchanged on the strength of the rest.
 func (vol *Volume) ExtentsForFile(ctx context.Context, id vhdimap.FileID) ([]vhdimap.FileExtent, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -214,6 +299,9 @@ func (vol *Volume) ExtentsForFile(ctx context.Context, id vhdimap.FileID) ([]vhd
 	e, err := vol.v.GetMFTEntry(id.Number)
 	if err != nil {
 		return nil, fmt.Errorf("ntfs: entry %d: %w", id.Number, err)
+	}
+	if isExtensionRecord(e) {
+		return nil, extensionRecordError(id.Number, e)
 	}
 	if uint64(e.SequenceNum) != id.Generation {
 		return nil, fmt.Errorf("ntfs: entry %d: %w", id.Number, vhdimap.ErrIdentityReused)
@@ -223,8 +311,7 @@ func (vol *Volume) ExtentsForFile(ctx context.Context, id vhdimap.FileID) ([]vhd
 	for _, attr := range e.DataStreams() {
 		frags, err := vol.v.AttributeFragments(attr)
 		if err != nil {
-			// One unreadable stream must not cost the rest of the file's map.
-			continue
+			return nil, fmt.Errorf("ntfs: entry %d: map %s: %w", id.Number, attr.GetAttributeName(), err)
 		}
 		for _, f := range frags {
 			if f.Resident || f.Length <= 0 {
@@ -338,4 +425,24 @@ func baseName(p string) string {
 		return p[i+1:]
 	}
 	return p
+}
+
+func isOrphanPath(p string) bool {
+	return strings.HasPrefix(p, libntfs.OrphanDir+"/")
+}
+
+// isExtensionRecord reports whether e holds attributes its base record ran out
+// of room for. Such a record is part of that file, not a file: the base record's
+// $ATTRIBUTE_LIST brings its attributes in, so the base already maps its
+// clusters. libntfs walks it like any other record, filed under OrphanDir for
+// want of a name, and taken for a file it read as one added whenever a file
+// grew past its record.
+func isExtensionRecord(e *libntfs.MFTEntry) bool {
+	return e.BaseRecordRef != 0
+}
+
+// extensionRecordError says that record n, an extension record, holds no file.
+func extensionRecordError(n uint64, e *libntfs.MFTEntry) error {
+	return fmt.Errorf("ntfs: entry %d is an extension record of entry %d: %w",
+		n, libntfs.FileReferenceEntry(e.BaseRecordRef), vhdimap.ErrFileNotFound)
 }

@@ -26,6 +26,7 @@ func TestSkipPolicy(t *testing.T) {
 		{libxfat.SkipDepthLimit, true},
 		{libxfat.SkipInvalidCluster, true},
 		{libxfat.SkipDeletedUnrecoverable, true},
+		{libxfat.SkipEntrySetDropped, true},
 		{libxfat.SkipReason("from-a-later-libxfat"), true},
 	} {
 		onSkip := walkOptions().OnSkip

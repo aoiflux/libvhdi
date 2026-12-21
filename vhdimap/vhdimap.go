@@ -55,6 +55,14 @@ var ErrNotSupported = errors.New("vhdimap: not supported by this filesystem")
 // was deleted and an unrelated file created over it.
 var ErrIdentityReused = errors.New("vhdimap: file identity has been reused")
 
+// ErrFileNotFound is returned by a lookup that read where the file's record
+// would be and found no file there: the slot is free.
+//
+// With ErrIdentityReused it is how a Filesystem that reports
+// Capabilities.DirectLookup proves a file absent. Any other error means the
+// record could not be read, which proves nothing either way.
+var ErrFileNotFound = errors.New("vhdimap: no such file")
+
 // ByteRange is a contiguous run of bytes, located on the disk.
 //
 // Offset is measured from the start of the disk, not from the start of the
@@ -89,8 +97,8 @@ func (r ByteRange) Overlaps(other ByteRange) bool {
 
 // Intersect returns the overlap of two ranges and whether there is one.
 func (r ByteRange) Intersect(other ByteRange) (ByteRange, bool) {
-	start := max64(r.Offset, other.Offset)
-	end := min64(r.End(), other.End())
+	start := max(r.Offset, other.Offset)
+	end := min(r.End(), other.End())
 	if end <= start {
 		return ByteRange{}, false
 	}
@@ -239,6 +247,17 @@ type Capabilities struct {
 	// being compared were opened at the same place. It is not an adjustment to
 	// apply: ByteRange offsets already include it.
 	BaseOffset int64
+
+	// DirectLookup reports that FileByID reads the file's own record, so its
+	// answer does not depend on a walk having reached the file. An entry with
+	// Deleted unset means the file is on the volume; an entry with Deleted set,
+	// or an error matching ErrFileNotFound or ErrIdentityReused, means it is
+	// not. Any other error leaves the question open.
+	//
+	// A partial comparison relies on it to tell a file that is gone from one
+	// that sat somewhere a walk could not read. False, the zero value, claims
+	// nothing, and such a file is reported as not compared.
+	DirectLookup bool
 }
 
 // Filesystem is what a volume parser must provide for file-level change
@@ -278,6 +297,50 @@ type Filesystem interface {
 	// same block shares, so reporting them would attribute one file's change to
 	// all of its neighbours.
 	ExtentsForFile(ctx context.Context, id FileID) ([]FileExtent, error)
+}
+
+// WalkSkip is one part of a volume a partial walk could not read: a directory
+// whose listing was not read in full, or a run of file records.
+//
+// Its identity is given in the terms entries use, so a caller can tell which
+// entries it can have cost: a directory by the ParentID its entries carry, a
+// record by the file number its entry would have carried.
+type WalkSkip struct {
+	// Path is where the omission sits, when the walk knows. It may be empty.
+	Path string
+
+	// ID is the directory, when Records is zero, as the ParentID its entries
+	// carry; otherwise the first record of the run. The zero ID means the walk
+	// could not say which directory, so any of them may have lost entries.
+	ID FileID
+
+	// Records is how many consecutive file records, from ID.Number, could not
+	// be read. Zero means ID is a directory.
+	Records uint64
+
+	// Reason is the filesystem library's short token for the omission, such as
+	// "read-error". Match on it, and treat one you do not know as damage.
+	Reason string
+
+	// Detail is the error behind the omission, for display.
+	Detail string
+}
+
+// PartialWalker is an optional interface for a Filesystem that can walk past
+// what it cannot read and say what it stepped over.
+//
+// WalkFiles fails on such a volume, because a walk that omits a directory in
+// silence makes every file in it read as deleted. A partial walk is for a caller
+// that will account for what was skipped.
+type PartialWalker interface {
+	// WalkFilesPartial calls fn for every entry it can read and returns what it
+	// could not. An entry whose record was read only in part is delivered and
+	// also covered by a skip. An empty result means the walk was whole, and then
+	// it delivered exactly what WalkFiles does.
+	//
+	// It returns an error when the walk could not proceed at all, or when fn
+	// returns one.
+	WalkFilesPartial(ctx context.Context, fn func(FileEntry) error) ([]WalkSkip, error)
 }
 
 // OwnerIndex is an optional interface for a parser that can answer reverse
@@ -326,20 +389,6 @@ type Journal interface {
 // can use the same machinery.
 type ChangedBlockSource interface {
 	ChangedRanges(ctx context.Context) ([]ByteRange, error)
-}
-
-func max64(a, b int64) int64 {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-func min64(a, b int64) int64 {
-	if a < b {
-		return a
-	}
-	return b
 }
 
 // Coalesce sorts ranges by offset and merges those that overlap or abut.

@@ -64,6 +64,27 @@
 // [VolumeDiff.Notes] states the limits in prose, so a report can be read by
 // someone who did not write the code that produced it.
 //
+// # Damaged volumes
+//
+// By default a volume is compared whole or not at all: a walk that cannot read
+// part of either state fails, because a file in the part it missed would be
+// reported as deleted or added. [DiffOptions.AllowPartialVolume] compares the
+// readable part instead, through [vhdimap.PartialWalker], and the result says
+// so: [VolumeDiff.Partial] is set, [VolumeDiff.Skipped] lists what each state
+// could not read, and [VolumeDiff.NotCompared] lists the files whose verdict
+// the unread part could change.
+//
+// The rule is that nothing is reported added, deleted or renamed because
+// something could not be read. A file found in one state only is added or
+// deleted when the other state was read whole, or when that state's
+// filesystem can look the file up by number ([vhdimap.Capabilities]
+// DirectLookup) and finds it gone. Otherwise it is not compared. A rename
+// stands only when both directories involved were read in full in the state
+// that could contradict it. Every bundled adapter walks partially; ext, XFS
+// and NTFS look files up directly, and FAT, exFAT and HFS+ cannot, so on them
+// a file found in one state only is not compared whenever the other state is
+// partial.
+//
 // # Read-only
 //
 // No code path here writes to an image. Every reader handed to a filesystem

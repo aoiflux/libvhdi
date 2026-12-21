@@ -1,3 +1,65 @@
+# Migrating to v0.5.0
+
+v0.5.0 removes one deprecated method and makes `change` stricter by default.
+**Consumers of the root `libvhdi` API need no code changes.**
+
+## Removed: `bat.VHDXBATParser.ReadBAT`
+
+Deprecated since v0.4.2. It read `blockCount + ceil(blockCount/chunkRatio)`
+entries whatever the disk type. On a differencing disk whose block count is not
+a multiple of the chunk ratio, that stops short of the last chunk's sector
+bitmap entry, and the sectors the disk holds in that chunk read from its
+parent. Pass the disk type instead:
+
+```go
+// Before
+t, err := p.ReadBAT(offset, blockCount, blockSize, sectorSize)
+
+// After: types.DiskTypeDifferential when the metadata has a parent locator,
+// otherwise types.DiskTypeDynamic or types.DiskTypeFixed.
+t, err := p.ReadBATForDiskType(offset, blockCount, blockSize, sectorSize, types.DiskTypeDifferential)
+```
+
+`bat.VHDBATParser.ReadBAT`, for VHD, is a different method and stays.
+
+## Behaviour change: a reader that returns short with no error now fails
+
+`io.ReaderAt` requires a read that returns fewer bytes than asked to say why.
+libvhdi now holds the reader you pass to `Open`, `OpenVHD`, `OpenVHDX` or a
+`ParentResolver` to that. A short count with a nil error becomes an error
+wrapping `io.ErrUnexpectedEOF`. On a differencing VHDX it used to get wrong
+data through with no error: stale buffer bytes for a written run, and written
+sectors served from the parent when the sector bitmap read came up short.
+`*os.File`, `*bytes.Reader` and `io.SectionReader` already keep the contract.
+
+## `change`: stricter by default, and one opt-in
+
+- **More damaged volumes are refused.** The ext, XFS, HFS+ and NTFS adapters
+  now fail a walk at the first thing it would have stepped over in silence:
+  an ext or XFS inode that will not read, a live MFT record that will not
+  parse, a catalog record or node that will not decode, an ext directory
+  nested past libext's depth cap. Each refusal is a `change_volume` warning,
+  as in v0.4.3. To compare such a volume anyway, set
+  `DiffOptions.AllowPartialVolume` (`-partial` in `examples/changes`); the
+  result lists what was skipped and which files could not be compared.
+- **ext volumes on partitioned disks are compared for the first time.** Every
+  ext volume not at byte 0 of the disk used to be refused as an invalid
+  superblock, so a Linux guest's report held its EFI partition and nothing
+  else. Expect its ext volumes, and their changed files, to appear.
+- **FAT12 and FAT16 root entries have new `file_number` values.** The fixed
+  root directory sits at cluster 0, so its first entry packed to the zero
+  identity and was dropped from the comparison. Root entries are now numbered
+  as if the root were cluster 1. Reports from earlier versions do not match on
+  these numbers.
+- **`FileByID` asks the allocation map.** On ext, `Deleted` now means libext
+  reports the inode free, and a slot that never held an inode returns an
+  error wrapping `vhdimap.ErrFileNotFound`. NTFS consults the `$MFT`
+  `$BITMAP`. On XFS, an inode number with no inode behind it returns an error
+  wrapping `vhdimap.ErrFileNotFound`.
+- **`vhdimap` additions are optional.** `PartialWalker` and
+  `Capabilities.DirectLookup` are new, and a `Filesystem` that implements
+  neither works as before.
+
 # Migrating to v0.4.0
 
 v0.4.0 adds pure VHD footer codecs to `types` and fixes which footer field

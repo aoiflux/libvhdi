@@ -211,6 +211,44 @@ func TestWalkToleratesACrossLinkedDirectory(t *testing.T) {
 	}
 }
 
+// TestFirstRootRecordHasAnIdentity: the FAT12 and FAT16 root has no cluster,
+// and libfat names it 0. Packed as it was, the root's first record became the
+// zero FileID, which the comparison drops as carrying no identity, so that
+// file was never reported however it changed.
+func TestFirstRootRecordHasAnIdentity(t *testing.T) {
+	f := newFloppy(t)
+	f.addRoot(shortRecord("FIRST.TXT", fatAttrArchive, 0))
+	f.dir(2, 0, shortRecord("INNER.TXT", fatAttrArchive, 0))
+	f.addRoot(shortRecord("SUB", fatAttrDirectory, 2))
+	vol := f.open(t)
+
+	byPath := map[string]vhdimap.FileEntry{}
+	if err := vol.WalkFiles(context.Background(), func(e vhdimap.FileEntry) error {
+		byPath[e.Path] = e
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkFiles: %v", err)
+	}
+
+	first, ok := byPath["/FIRST.TXT"]
+	if !ok {
+		t.Fatal("/FIRST.TXT was not delivered")
+	}
+	if first.ID.IsZero() {
+		t.Fatal("the root's first record has the zero identity")
+	}
+	if first.ParentID.IsZero() || first.ParentID != byPath["/SUB"].ParentID {
+		t.Errorf("root entries name their directory as %+v and %+v; want one nonzero identity",
+			first.ParentID, byPath["/SUB"].ParentID)
+	}
+	if got, err := vol.FileByID(context.Background(), first.ID); err != nil || got.Path != "/FIRST.TXT" {
+		t.Errorf("FileByID = %q, %v; want /FIRST.TXT", got.Path, err)
+	}
+	if got := byPath["/SUB/INNER.TXT"].ParentID; got != (vhdimap.FileID{Number: 2 << 32}) {
+		t.Errorf("a subdirectory's entries name it as %+v, want its first cluster", got)
+	}
+}
+
 // TestSkipPolicy covers the reasons no small image reaches. Every reason but a
 // revisit fails the walk, including one libfat has yet to define.
 func TestSkipPolicy(t *testing.T) {
@@ -224,6 +262,7 @@ func TestSkipPolicy(t *testing.T) {
 		{libfat.SkipDepthLimit, true},
 		{libfat.SkipInvalidCluster, true},
 		{libfat.SkipDeletedUnrecoverable, true},
+		{libfat.SkipTruncatedListing, true},
 		{libfat.SkipReason("from-a-later-libfat"), true},
 	} {
 		err := walkOptions().OnSkip("/D", libfat.DirEntry{}, tc.reason, cause)

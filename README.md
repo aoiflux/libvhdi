@@ -62,7 +62,7 @@ without an external C dependency.
 | [docs/SPEC-COMPLIANCE.md](docs/SPEC-COMPLIANCE.md) | Deliberate deviations, recovery paths beyond the specification, and the qemu disagreement |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Module layout, the zero-dependency constraint, and the three tiers of change tracking |
 | [docs/FORENSICS.md](docs/FORENSICS.md) | What the library guarantees, what to check before trusting a result, and the limitations worth stating in a report |
-| [docs/MIGRATION.md](docs/MIGRATION.md) | Upgrading to v0.4.0 and v0.3.0. Most consumers need no changes |
+| [docs/MIGRATION.md](docs/MIGRATION.md) | Upgrading to v0.5.0, v0.4.0 and v0.3.0. Most consumers need no changes |
 | [Release notes](https://github.com/aoiflux/libvhdi/releases/latest) | What changed in the current release, why it matters, and what it does not claim |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
 
@@ -70,6 +70,13 @@ without an external C dependency.
 
 ```
 go get github.com/aoiflux/libvhdi
+```
+
+File-level change detection is a separate module, so the core keeps no
+dependencies:
+
+```
+go get github.com/aoiflux/libvhdi/change
 ```
 
 ## Quick Start
@@ -550,7 +557,7 @@ go run ./examples/readat <disk> <offset> <length>
 ### 5) File-level checkpoint diff
 
 ```
-cd examples/changes && go run . [-since N] [-json] [-blocks] <disk.avhdx>
+cd examples/changes && go run . [-since N] [-json] [-blocks] [-partial] <disk.avhdx>
 ```
 
 Reports which files a checkpoint wrote, by intersecting the byte ranges libvhdi
@@ -564,6 +571,12 @@ both states, `inferred` when the identity had to be synthesised because the
 format records none. `-blocks` skips the filesystem layer entirely and reports
 the changed byte ranges alone, which is what the core module gives you without
 this module at all.
+
+A volume that cannot be read in full is refused by default, with a warning
+naming the cause. `-partial` (`DiffOptions.AllowPartialVolume`) compares the
+readable part instead and lists what was skipped and which files could not be
+compared. Nothing is reported added, deleted or renamed because something could
+not be read; see [docs/FORENSICS.md](docs/FORENSICS.md).
 
 This example is a separate module: it depends on `libvhdi/change`, which depends
 on six filesystem libraries.

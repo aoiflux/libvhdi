@@ -39,7 +39,10 @@ type Volume struct {
 	base int64
 }
 
-var _ vhdimap.Filesystem = (*Volume)(nil)
+var (
+	_ vhdimap.Filesystem    = (*Volume)(nil)
+	_ vhdimap.PartialWalker = (*Volume)(nil)
+)
 
 // Open reads the ext volume that begins at base within r.
 //
@@ -49,7 +52,13 @@ func Open(r io.ReaderAt, base, size int64) (*Volume, error) {
 	if r == nil {
 		return nil, fmt.Errorf("ext: nil reader")
 	}
-	fs, err := libext.OpenWithOptions(readonly.Wrap(r), openOptions(base, size))
+	if base < 0 || base > size {
+		return nil, fmt.Errorf("ext: volume at %d lies outside a disk of %d bytes", base, size)
+	}
+	// libext reads from the start of its reader and adds BaseOffset only to the
+	// offsets it reports, so it is handed the volume, not the disk.
+	volume := io.NewSectionReader(readonly.Wrap(r), base, size-base)
+	fs, err := libext.OpenWithOptions(volume, openOptions(base, size))
 	if err != nil {
 		return nil, fmt.Errorf("ext: open at %d: %w", base, err)
 	}
@@ -59,17 +68,27 @@ func Open(r io.ReaderAt, base, size int64) (*Volume, error) {
 // openOptions returns the libext options for a volume at base within a disk of
 // the given size.
 //
-// ImageSize is given because the read-only wrapper hides the reader's size from
-// libext. StopOnReadError makes a directory that cannot be listed fail the
-// walk: from libext v0.4.2 the default skips it with a warning this adapter has
-// no channel for, so its subtree would drop out of the diff in silence and its
-// files read as created or deleted.
+// libext's reader starts at the volume, so ImageSize is what remains of the disk
+// from base, and BaseOffset turns the offsets libext reports back into disk
+// offsets. ImageSize is given because the read-only wrapper hides the reader's
+// size from libext. StopOnReadError is left to each walk: on the volume, libext
+// applies it to every walk, the one meant to step over damage and report it
+// included.
 func openOptions(base, size int64) libext.Options {
 	return libext.Options{
-		ImageSize:       uint64(size),
-		BaseOffset:      base,
-		StopOnReadError: true,
+		ImageSize:  uint64(size - base),
+		BaseOffset: base,
 	}
+}
+
+// strictWalkOptions makes a walk fail rather than omit anything: a directory
+// that cannot be listed, an entry whose inode cannot be read, a malformed record
+// that would end a listing early, a directory nested past libext's depth cap.
+// Without it libext steps over each with a warning this adapter has no channel
+// for, so the subtree drops out of the diff in silence and its files read as
+// created or deleted.
+func strictWalkOptions() libext.WalkOptions {
+	return libext.WalkOptions{StopOnReadError: true}
 }
 
 // Close releases the volume.
@@ -91,7 +110,9 @@ func (vol *Volume) Capabilities() vhdimap.Capabilities {
 		RecordsChanged:  c.MetadataChangeTimes,
 		HasNamedStreams: false,
 		HasJournal:      c.Journaled,
-		BaseOffset:      vol.base,
+		// FileByID reads the inode and its bitmap bit by number.
+		DirectLookup: true,
+		BaseOffset:   vol.base,
 	}
 }
 
@@ -106,16 +127,16 @@ func (vol *Volume) VolumeIdentity(ctx context.Context) (string, error) {
 
 // WalkFiles calls fn for every entry reachable from the root directory.
 //
-// A directory that cannot be listed ends the walk with its error rather than
-// being skipped, so a partial walk is never returned as a whole one. See
-// openOptions.
+// Anything the walk cannot read ends it with its error rather than being
+// skipped, so a partial walk is never returned as a whole one. See
+// strictWalkOptions.
 //
 // The "." and ".." records are skipped. They name directories reported in their
 // own right, and letting them through would make every directory appear twice
 // under two identities -- and a self-link's extents are the directory's own, so
 // the duplicate would be counted as a second changed file.
 func (vol *Volume) WalkFiles(ctx context.Context, fn func(vhdimap.FileEntry) error) error {
-	err := vol.fs.WalkDirContext(ctx, libext.RootInode, func(p string, e libext.DirEntry) error {
+	err := vol.fs.WalkDirWithOptions(ctx, libext.RootInode, strictWalkOptions(), func(p string, e libext.DirEntry) error {
 		if e.Name == "." || e.Name == ".." {
 			return nil
 		}
@@ -127,7 +148,63 @@ func (vol *Volume) WalkFiles(ctx context.Context, fn func(vhdimap.FileEntry) err
 	return nil
 }
 
+// WalkFilesPartial is WalkFiles for a volume that may be damaged: what libext
+// cannot read is returned as skips rather than failing the walk.
+func (vol *Volume) WalkFilesPartial(ctx context.Context, fn func(vhdimap.FileEntry) error) ([]vhdimap.WalkSkip, error) {
+	var skips []vhdimap.WalkSkip
+	opts := libext.WalkOptions{OnSkip: func(p string, e libext.DirEntry, reason libext.SkipReason, err error) error {
+		if s, ok := skipOf(p, e.Inode, reason, err); ok {
+			skips = append(skips, s)
+		}
+		return nil
+	}}
+	err := vol.fs.WalkDirWithInodeOptions(ctx, libext.RootInode, opts, func(p string, e libext.DirEntry, ino libext.Inode) error {
+		if e.Name == "." || e.Name == ".." || !inodeRead(ino) {
+			return nil
+		}
+		return fn(entryFrom(p, e))
+	})
+	if err != nil {
+		return nil, fmt.Errorf("ext: walk: %w", err)
+	}
+	return skips, nil
+}
+
+// inodeRead reports whether the walk read an entry's inode. One it could not
+// read leaves the entry without its generation, so it would carry another
+// file's identity; the walk reports it to OnSkip next, and skipOf records it.
+func inodeRead(ino libext.Inode) bool { return ino.Number != 0 }
+
+// skipOf turns an omission libext reports into a vhdimap.WalkSkip. A revisit
+// is not one: the directory's contents were delivered under the path that
+// reached it first.
+//
+// An entry whose inode could not be read is a record. The reasons that concern
+// a directory name it by its inode number, which is what its entries carry as
+// their parent. A reason this adapter does not know names nothing, so it reads
+// as a directory the walk cannot say.
+func skipOf(path string, inode uint32, reason libext.SkipReason, err error) (vhdimap.WalkSkip, bool) {
+	s := vhdimap.WalkSkip{Path: path, Reason: string(reason)}
+	if err != nil {
+		s.Detail = err.Error()
+	}
+	switch reason {
+	case libext.SkipRevisit:
+		return vhdimap.WalkSkip{}, false
+	case libext.SkipInodeUnreadable:
+		s.ID, s.Records = vhdimap.FileID{Number: uint64(inode)}, 1
+	case libext.SkipReadError, libext.SkipPartialRead, libext.SkipDepthLimit:
+		s.ID = vhdimap.FileID{Number: uint64(inode)}
+	}
+	return s, true
+}
+
 // FileByID returns one inode by identity.
+//
+// The inode's bitmap bit is read with it, so a file that is gone is told from
+// one that cannot be read: a free slot that still holds this file comes back
+// with Deleted set, a slot reused since as vhdimap.ErrIdentityReused, and one
+// nothing ever lived in as vhdimap.ErrFileNotFound. See inodeVerdict.
 //
 // ext stores a file's name in its parent's directory block rather than in the
 // inode, so a lookup by number alone cannot name the file. The path resolver
@@ -141,20 +218,20 @@ func (vol *Volume) FileByID(ctx context.Context, id vhdimap.FileID) (vhdimap.Fil
 	if err != nil {
 		return vhdimap.FileEntry{}, err
 	}
-	ino, err := vol.fs.ReadInode(num)
+	ino, state, err := vol.fs.ReadInodeState(num)
 	if err != nil {
 		return vhdimap.FileEntry{}, fmt.Errorf("ext: inode %d: %w", num, err)
 	}
-	if uint64(ino.Generation) != id.Generation {
-		return vhdimap.FileEntry{}, fmt.Errorf("ext: inode %d has generation %d, want %d: %w",
-			num, ino.Generation, id.Generation, vhdimap.ErrIdentityReused)
+	deleted, err := inodeVerdict(id, ino, state)
+	if err != nil {
+		return vhdimap.FileEntry{}, err
 	}
 
 	entry := vhdimap.FileEntry{
 		ID:      id,
 		Size:    int64(ino.Size),
 		IsDir:   ino.IsDirectory,
-		Deleted: ino.Deleted(),
+		Deleted: deleted,
 		Times: vhdimap.Times{
 			Modified: ino.Mtime,
 			Accessed: ino.Atime,
@@ -179,6 +256,28 @@ func (vol *Volume) FileByID(ctx context.Context, id vhdimap.FileID) (vhdimap.Fil
 		}
 	}
 	return entry, nil
+}
+
+// inodeVerdict says what an inode slot's state means for id: whether the file
+// is there and deleted, or an error when the slot holds a different file or
+// never held one. libext decides free by links, as the kernel does, so a
+// deletion still on the orphan list reads as deleted.
+func inodeVerdict(id vhdimap.FileID, ino libext.Inode, state libext.InodeState) (deleted bool, err error) {
+	switch state {
+	case libext.InodeStateInUse, libext.InodeStateFree:
+	default:
+		return false, fmt.Errorf("ext: inode %d is in state %s", id.Number, state)
+	}
+	if state == libext.InodeStateFree && ino.Number == 0 {
+		// libext hands back the zero Inode for a slot past the part of the
+		// table ever written: no file of this volume lived there.
+		return false, fmt.Errorf("ext: inode %d was never written: %w", id.Number, vhdimap.ErrFileNotFound)
+	}
+	if uint64(ino.Generation) != id.Generation {
+		return false, fmt.Errorf("ext: inode %d has generation %d, want %d: %w",
+			id.Number, ino.Generation, id.Generation, vhdimap.ErrIdentityReused)
+	}
+	return state == libext.InodeStateFree, nil
 }
 
 // ExtentsForFile returns the disk ranges backing a file.

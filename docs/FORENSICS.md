@@ -240,12 +240,56 @@ when the older image is missing, when the volume holds a format no adapter
 reads, when it could not be read in full, or when `SkipVolumes` was set. The
 warnings say which.
 
-**A volume is compared whole or not at all.** If the walk cannot list a
-directory, or the NTFS `$MFT` run list does not fit the volume, the volume is
-refused. A `change_volume` warning names the cause. A partial comparison would
+**By default a volume is compared whole or not at all.** If the walk cannot
+read part of either state (a directory that will not list, an inode or MFT
+record that will not parse, a catalog node that will not read, or an NTFS
+`$MFT` run list that does not fit the volume), the volume is refused. A
+`change_volume` warning names the cause. A naive partial comparison would
 report every file it missed as deleted. The one exception is a directory
 linked from two places: it is read once, under the name met first, so nothing
 is missing.
+
+**A file whose extent map cannot be read is noted, not judged.** Without the
+map a write cannot be placed in the file, so it is left out of the volume's
+files with a note, `extent map unreadable for <path>`, rather than reported
+unchanged. On NTFS a stream whose run list ends before its declared size, or
+runs off the volume, counts: the part it cannot place may be the part that
+changed.
+
+**On NTFS a file is reported once, under one of its names.** The walk reads
+the MFT, one record per file, so a file with several hard links appears under
+the name libntfs picks, and its other names are not listed. Look a file up by
+`file_number`, not by path, when it may have links, as the files Windows links
+into `WinSxS` do. 0.4.4 listed some of those other names by mistake: a name
+held in an extension record was reported as a file of its own.
+
+**`DiffOptions.AllowPartialVolume` compares what can be read, and lists the
+rest.** The volume is marked `partial`, `skipped` lists each region a state
+could not read, and `not_compared` lists each file whose verdict the unread
+part could change, with a reason. A `change_volume_partial` warning says so at
+the top of the document. What the opt-in will and will not report:
+
+- A file found in only one state is called added or deleted only when the
+  other state was read whole, or when that state's filesystem can look the
+  file up by number and finds its record free or reused. ext, XFS and NTFS can.
+  FAT, exFAT and HFS+ cannot, so there a file found in one state only is
+  `not_compared` (`absence-unproven`) whenever the other state is partial. A
+  lookup that finds the file live elsewhere gives `unreached`, and one that
+  fails gives `lookup-failed`.
+- A file whose own record lies in a run that could not be read is
+  `record-unread`, even if a walk delivered something for it.
+- A rename stands only when the directory it left was read in full in the
+  newer state and the directory it entered was read in full in the older one.
+  Otherwise it is `rename-unproven`: another link to the file may sit in what
+  was not read.
+- A modification needs no proof of absence, so it is reported as usual.
+- On NTFS, a file whose parent chain cannot be followed is reported at the
+  path `/$ORPHAN/<record number>`, which libntfs makes up; no such directory
+  exists on the volume. Its name is still its own, so it does not read as
+  renamed when the other state can follow the chain.
+
+The opt-in trades a refusal for a smaller answer. Read `not_compared` before
+concluding that a file did not change.
 
 **The two states must be the same volume.** Comparing two different ones reports
 every file as changed, and nothing in the output would say the comparison was

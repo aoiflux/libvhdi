@@ -214,14 +214,8 @@ func (r *Resolver) readPerSector(dst []byte, blockIndex uint32, offsetInBlock, v
 		}
 
 		// Translate the sector run into a byte range within dst.
-		start := s*r.sectorSize - offsetInBlock
-		if start < 0 {
-			start = 0
-		}
-		end := run*r.sectorSize - offsetInBlock
-		if end > int64(len(dst)) {
-			end = int64(len(dst))
-		}
+		start := max(s*r.sectorSize-offsetInBlock, 0)
+		end := min(run*r.sectorSize-offsetInBlock, int64(len(dst)))
 
 		chunk := dst[start:end]
 		at := virtualOffset + start

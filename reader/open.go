@@ -183,7 +183,7 @@ func deriveSize(r io.ReaderAt) (int64, error) {
 // detectFormat sniffs the signature at offset 0.
 func detectFormat(r io.ReaderAt) (types.FileFormat, error) {
 	sig := make([]byte, 8)
-	if _, err := r.ReadAt(sig, 0); err != nil {
+	if _, err := requireFullReads(r).ReadAt(sig, 0); err != nil {
 		return types.FileFormatUnknown, err
 	}
 	if string(sig) == types.VHDXFileSignature {

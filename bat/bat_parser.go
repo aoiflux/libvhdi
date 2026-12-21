@@ -69,7 +69,7 @@ func (p *VHDBATParser) ReadBAT(offset int64, blockCount uint32, blockSize uint32
 		Entries:          make([]types.BlockAllocationEntry, blockCount),
 	}
 
-	for i := uint32(0); i < blockCount; i++ {
+	for i := range blockCount {
 		entryValue := binary.BigEndian.Uint32(rawBuf[i*4:])
 		isAllocated := entryValue != types.VHDUnallocatedBlockMarker
 
@@ -142,27 +142,6 @@ func VHDXBATEntryCount(blockCount, chunkRatio uint64, diskType types.DiskType) u
 // chunk's sector bitmap is not present, or when its entry lies beyond the end
 // of the BAT, which happens only to the last chunk of a fixed or dynamic disk.
 func (p *VHDXBATParser) ReadBATForDiskType(offset int64, blockCount, blockSize, sectorSize uint32, diskType types.DiskType) (*types.VHDXBlockAllocationTable, error) {
-	return p.readBAT(offset, blockCount, blockSize, sectorSize, func(blocks, chunkRatio uint64) uint64 {
-		return VHDXBATEntryCount(blocks, chunkRatio, diskType)
-	})
-}
-
-// ReadBAT reads the VHDX BAT from the specified offset and block count, reading
-// blockCount + ceil(blockCount/chunkRatio) entries whatever the disk type.
-//
-// Deprecated: That count is one more than a fixed or dynamic BAT needs, and for
-// a differencing disk whose block count is not a multiple of the chunk ratio it
-// stops short of the last chunk's sector bitmap entry. The bitmap is then
-// reported absent, and the sectors the disk holds in that chunk read from its
-// parent. Use ReadBATForDiskType.
-func (p *VHDXBATParser) ReadBAT(offset int64, blockCount uint32, blockSize uint32, sectorSize uint32) (*types.VHDXBlockAllocationTable, error) {
-	return p.readBAT(offset, blockCount, blockSize, sectorSize, func(blocks, chunkRatio uint64) uint64 {
-		return blocks + (blocks+chunkRatio-1)/chunkRatio
-	})
-}
-
-// readBAT reads a VHDX BAT of entries(blockCount, chunkRatio) raw entries.
-func (p *VHDXBATParser) readBAT(offset int64, blockCount, blockSize, sectorSize uint32, entries func(blocks, chunkRatio uint64) uint64) (*types.VHDXBlockAllocationTable, error) {
 	if blockCount == 0 {
 		return nil, errors.New("invalid block count")
 	}
@@ -187,7 +166,7 @@ func (p *VHDXBATParser) readBAT(offset int64, blockCount, blockSize, sectorSize 
 	// One sector bitmap entry follows every chunkRatio data blocks. Whether the
 	// last chunk's entry is inside the BAT depends on the count being read.
 	sectorBitmapCount := (uint64(blockCount) + chunkRatio - 1) / chunkRatio
-	totalEntries := entries(uint64(blockCount), chunkRatio)
+	totalEntries := VHDXBATEntryCount(uint64(blockCount), chunkRatio, diskType)
 
 	// Bulk-read all raw BAT entries in one I/O call.
 	rawBuf := make([]byte, totalEntries*8)
@@ -195,7 +174,7 @@ func (p *VHDXBATParser) readBAT(offset int64, blockCount, blockSize, sectorSize 
 		return nil, err
 	}
 	rawEntries := make([]uint64, totalEntries)
-	for i := uint64(0); i < totalEntries; i++ {
+	for i := range totalEntries {
 		rawEntries[i] = binary.LittleEndian.Uint64(rawBuf[i*8:])
 	}
 
@@ -211,7 +190,7 @@ func (p *VHDXBATParser) readBAT(offset int64, blockCount, blockSize, sectorSize 
 	}
 
 	// Parse sector bitmap BAT entries.
-	for c := uint64(0); c < sectorBitmapCount; c++ {
+	for c := range sectorBitmapCount {
 		// The sector bitmap entry for chunk c is at raw index c*(chunkRatio+1)+chunkRatio.
 		sbBatIndex := c*(chunkRatio+1) + chunkRatio
 		if sbBatIndex >= totalEntries {
@@ -228,7 +207,7 @@ func (p *VHDXBATParser) readBAT(offset int64, blockCount, blockSize, sectorSize 
 		}
 	}
 
-	for i := uint32(0); i < blockCount; i++ {
+	for i := range blockCount {
 		// BAT index for data block i, accounting for interleaved bitmap entries:
 		//   batIndex = i + i/chunkRatio
 		batIndex := uint64(i) + uint64(i)/chunkRatio
@@ -373,7 +352,7 @@ func (sb *SectorBitmap) GetAllocatedSectorRanges() []types.SectorRangeDescriptor
 	inRange := false
 	var rangeStart uint32
 
-	for i := uint32(0); i < totalSectors; i++ {
+	for i := range totalSectors {
 		isAllocated := sb.IsSectorAllocated(i)
 
 		if isAllocated && !inRange {

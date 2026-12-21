@@ -116,9 +116,9 @@ func TestVHDXBATPayloadBlockFullyAllocated(t *testing.T) {
 	data := buildVHDXBATData([]uint64{entry, 0 /* sector bitmap placeholder */})
 
 	p := bat.NewVHDXBATParser(bytes.NewReader(data))
-	b, err := p.ReadBAT(0, 1, 2*1024*1024, 512)
+	b, err := p.ReadBATForDiskType(0, 1, 2*1024*1024, 512, types.DiskTypeDynamic)
 	if err != nil {
-		t.Fatalf("ReadBAT: %v", err)
+		t.Fatalf("ReadBATForDiskType: %v", err)
 	}
 
 	alloc, _ := bat.IsAllocatedVHDX(b, 0)
@@ -141,9 +141,9 @@ func TestVHDXBATPayloadBlockNotPresent(t *testing.T) {
 	data := buildVHDXBATData([]uint64{entry, 0})
 
 	p := bat.NewVHDXBATParser(bytes.NewReader(data))
-	b, err := p.ReadBAT(0, 1, 2*1024*1024, 512)
+	b, err := p.ReadBATForDiskType(0, 1, 2*1024*1024, 512, types.DiskTypeDynamic)
 	if err != nil {
-		t.Fatalf("ReadBAT: %v", err)
+		t.Fatalf("ReadBATForDiskType: %v", err)
 	}
 
 	alloc, _ := bat.IsAllocatedVHDX(b, 0)
@@ -225,16 +225,6 @@ func TestVHDXBATForDiskTypeLastPartialChunk(t *testing.T) {
 	if e := b.Entries[16]; e.BlockState != types.BlockStatePartiallyAllocated || e.FileOffset != 10<<20 {
 		t.Errorf("block 16 = %+v, want PARTIALLY_PRESENT at %d", e, 10<<20)
 	}
-
-	// ReadBAT keeps its v0.4.1 count, which stops short of the chunk-1 entry.
-	// This is why it is deprecated.
-	legacy, err := p.ReadBAT(0, blocks, blockSize, 512)
-	if err != nil {
-		t.Fatalf("ReadBAT: %v", err)
-	}
-	if got := legacy.SectorBitmapOffsets[1]; got != -1 {
-		t.Errorf("ReadBAT SectorBitmapOffsets[1] = %d, want -1 (unchanged legacy behaviour)", got)
-	}
 }
 
 // ============================================================================
@@ -284,7 +274,7 @@ func TestSectorBitmapPartial(t *testing.T) {
 		t.Fatalf("ReadSectorBitmap: %v", err)
 	}
 
-	for i := uint32(0); i < 8; i++ {
+	for i := range uint32(8) {
 		if !sb.IsSectorAllocated(i) {
 			t.Errorf("sector %d should be allocated", i)
 		}

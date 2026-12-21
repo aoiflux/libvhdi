@@ -1,7 +1,7 @@
 # Support matrix
 
 What libvhdi reads, what it does not, and what is not a VHD/VHDX concept at all.
-Current as of v0.4.4.
+Current as of v0.5.0.
 
 Three symbols are used throughout: **✔** supported, **~** partial (with the
 limit named), **✘** not supported, **–** not applicable to the format.
@@ -73,7 +73,7 @@ is not later mistaken for a defect.
 | --- | :--: | --- |
 | Automatic parent resolution | ✔ | Searches the image's own directory by default. `Open` and `OpenFile` behave identically from v0.3.0 |
 | Parent identity verification | ✔ | A parent is never accepted on virtual size alone |
-| Mixed-format chains | ~ | A parent's format is always detected from its own signature and never inherited from its child, so a VHDX child over a VHD parent is structurally supported. No cross-format fixture exists yet, so this is not covered end to end |
+| Mixed-format chains | ✔ | A VHDX child over a VHD parent, and a VHD child over a VHDX parent, resolve, read, map extents and report change as a single-format chain does (the first at 512- and 4096-byte VHDX sectors); a VHD parent with the wrong identity is refused. A parent's format is detected from its own signature, never inherited. One caveat: the byte order in which each format names a parent of the other is libvhdi's reading, not yet checked against a mixed chain from another producer |
 | Cycle detection | ✔ | Keyed on the resolved path, falling back to the disk GUID. A path key is used because two VHDX images that omit the virtual disk identifier both report the zero GUID |
 | Chain depth bound | ✔ | `Options.MaxChainDepth`, default 32 |
 | Fail-closed on a missing parent | ✔ | Reads into unbacked ranges return `ErrParentRequired`. Zeroes would be indistinguishable from genuine contents |

@@ -16,6 +16,7 @@
 //	go run . -since 2 disk.avhdx       # since two checkpoints back
 //	go run . -json disk.avhdx          # as a JSON document
 //	go run . -blocks disk.avhdx        # block ranges only, no filesystem opened
+//	go run . -partial disk.avhdx       # compare what a damaged volume still holds
 //
 // This is a separate module. It depends on libvhdi/change, which depends on six
 // filesystem libraries, and folding it into the root would drag all of them
@@ -36,26 +37,39 @@ import (
 	"github.com/aoiflux/libvhdi/report"
 )
 
+// settings is what the command line asked for.
+type settings struct {
+	since    int
+	asJSON   bool
+	blocks   bool
+	extents  bool
+	maxFiles int
+	partial  bool
+}
+
 func main() {
-	since := flag.Int("since", 1, "chain index to compare against; 1 is the immediate parent")
-	asJSON := flag.Bool("json", false, "emit a JSON document instead of a summary")
-	blocks := flag.Bool("blocks", false, "report changed byte ranges only, without opening any filesystem")
-	extents := flag.Bool("extents", false, "include the raw changed byte ranges in the JSON document")
-	maxFiles := flag.Int("max", 0, "cap the number of files reported; 0 means no cap")
+	var s settings
+	flag.IntVar(&s.since, "since", 1, "chain index to compare against; 1 is the immediate parent")
+	flag.BoolVar(&s.asJSON, "json", false, "emit a JSON document instead of a summary")
+	flag.BoolVar(&s.blocks, "blocks", false, "report changed byte ranges only, without opening any filesystem")
+	flag.BoolVar(&s.extents, "extents", false, "include the raw changed byte ranges in the JSON document")
+	flag.IntVar(&s.maxFiles, "max", 0, "cap the number of files reported; 0 means no cap")
+	flag.BoolVar(&s.partial, "partial", false,
+		"compare the readable part of a damaged volume and list what was skipped, instead of refusing it")
 	flag.Parse()
 
 	if flag.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "usage: changes [-since N] [-json] [-blocks] [-extents] [-max N] <disk>")
+		fmt.Fprintln(os.Stderr, "usage: changes [-since N] [-json] [-blocks] [-extents] [-max N] [-partial] <disk>")
 		os.Exit(2)
 	}
 
-	if err := run(flag.Arg(0), *since, *asJSON, *blocks, *extents, *maxFiles); err != nil {
+	if err := run(flag.Arg(0), s); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 }
 
-func run(path string, since int, asJSON, blocks, extents bool, maxFiles int) error {
+func run(path string, s settings) error {
 	ctx := context.Background()
 
 	disk, err := libvhdi.OpenFile(path)
@@ -71,10 +85,10 @@ func run(path string, since int, asJSON, blocks, extents bool, maxFiles int) err
 		fmt.Fprintf(os.Stderr, "warning: chain incomplete: %v\n", disk.ParentResolveError())
 	}
 
-	doc, err := change.Compare(ctx, disk, since, &change.Options{
-		SkipVolumes: blocks,
-		Diff:        change.DiffOptions{MaxFiles: maxFiles},
-		Report:      report.ChangeOptions{IncludeExtents: extents},
+	doc, err := change.Compare(ctx, disk, s.since, &change.Options{
+		SkipVolumes: s.blocks,
+		Diff:        change.DiffOptions{MaxFiles: s.maxFiles, AllowPartialVolume: s.partial},
+		Report:      report.ChangeOptions{IncludeExtents: s.extents},
 	})
 	if err != nil {
 		if errors.Is(err, change.ErrVolumeMismatch) {
@@ -84,10 +98,10 @@ func run(path string, since int, asJSON, blocks, extents bool, maxFiles int) err
 		return err
 	}
 
-	if asJSON {
+	if s.asJSON {
 		return report.Write(os.Stdout, doc)
 	}
-	print(doc, path, since)
+	print(doc, path, s.since)
 	return nil
 }
 
@@ -121,6 +135,11 @@ func print(doc *report.ChangeReport, path string, since int) {
 		if v.VolumeIdentity != "" {
 			fmt.Printf("  identity: %s\n", v.VolumeIdentity)
 		}
+		if v.Partial {
+			// Said before the files, so nobody reads the list as the whole story.
+			fmt.Printf("  read in part: %d regions skipped, %d files not compared\n",
+				len(v.Skipped), len(v.NotCompared))
+		}
 		if len(v.Files) == 0 {
 			fmt.Println("  no files changed in the written ranges")
 		}
@@ -148,12 +167,31 @@ func print(doc *report.ChangeReport, path string, since int) {
 			}
 		}
 
+		for _, sk := range v.Skipped {
+			fmt.Printf("  skipped   %s state: %s (%s)", sk.State, orUnknown(sk.Path), sk.Reason)
+			if sk.Detail != "" {
+				fmt.Printf(": %s", sk.Detail)
+			}
+			fmt.Println()
+		}
+		for _, u := range v.NotCompared {
+			fmt.Printf("  not compared  %s  (found in %s; %s)\n", u.Path, u.FoundIn, u.Reason)
+		}
+
 		for _, n := range v.Notes {
 			fmt.Printf("  note: %s\n", n)
 		}
 	}
 
 	printWarnings(doc)
+}
+
+// orUnknown names a skipped region whose path the walk could not give.
+func orUnknown(path string) string {
+	if path == "" {
+		return "(path unknown)"
+	}
+	return path
 }
 
 func printWarnings(doc *report.ChangeReport) {

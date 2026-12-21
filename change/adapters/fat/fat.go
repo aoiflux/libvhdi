@@ -50,9 +50,15 @@ type Volume struct {
 	mu      sync.Mutex
 	index   map[vhdimap.FileID]libfat.DirEntry
 	indexed bool
+	// indexPartial is set when the walk behind index stepped over a directory,
+	// so a lookup that misses can say the index is not the whole volume.
+	indexPartial bool
 }
 
-var _ vhdimap.Filesystem = (*Volume)(nil)
+var (
+	_ vhdimap.Filesystem    = (*Volume)(nil)
+	_ vhdimap.PartialWalker = (*Volume)(nil)
+)
 
 // Open reads the FAT volume that begins at base within r.
 //
@@ -118,11 +124,12 @@ func walkOptions() libfat.WalkOptions {
 
 // refuseSkippedDirectory fails the walk on a directory libfat steps over.
 //
-// libfat skips such a directory and carries on, and this adapter has no
-// channel for a partial walk: the subtree would drop out of the diff in
-// silence and its files read as created or deleted. A revisit is the one
-// exception, because the directory was already walked under its first name.
-// Any other reason, including one a later libfat adds, fails.
+// libfat skips such a directory and carries on, and WalkFiles has no channel
+// to say so: the subtree would drop out of the diff in silence and its files
+// read as created or deleted. WalkFilesPartial is the walk that reports it. A
+// revisit is the one exception, because the directory was already walked
+// under its first name. Any other reason, including one a later libfat adds,
+// fails.
 func refuseSkippedDirectory(path string, _ libfat.DirEntry, reason libfat.SkipReason, err error) error {
 	if reason == libfat.SkipRevisit {
 		return nil
@@ -150,6 +157,65 @@ func (vol *Volume) WalkFiles(ctx context.Context, fn func(vhdimap.FileEntry) err
 		return fmt.Errorf("fat: walk: %w", err)
 	}
 	return nil
+}
+
+// WalkFilesPartial is WalkFiles for a volume that may be damaged: a directory
+// libfat cannot read in full is returned as a skip rather than failing the walk.
+// The index FileByID and ExtentsForFile resolve through is rebuilt from this
+// walk, so every file it delivered can be looked up.
+func (vol *Volume) WalkFilesPartial(ctx context.Context, fn func(vhdimap.FileEntry) error) ([]vhdimap.WalkSkip, error) {
+	var skips []vhdimap.WalkSkip
+	opts := libfat.WalkOptions{OnSkip: func(path string, e libfat.DirEntry, reason libfat.SkipReason, err error) error {
+		if s, ok := skipOf(path, e, reason, err); ok {
+			skips = append(skips, s)
+		}
+		return nil
+	}}
+
+	index := make(map[vhdimap.FileID]libfat.DirEntry)
+	err := vol.v.WalkWithOptions(ctx, opts, func(path string, parentFirstCluster uint32, e libfat.DirEntry) error {
+		entry, ok := vol.entryFrom(path, parentFirstCluster, e)
+		if !ok {
+			return nil
+		}
+		e.Path = path
+		index[entry.ID] = e
+		return fn(entry)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("fat: walk: %w", err)
+	}
+
+	vol.mu.Lock()
+	vol.index, vol.indexed, vol.indexPartial = index, true, len(skips) > 0
+	vol.mu.Unlock()
+	return skips, nil
+}
+
+// skipOf turns an omission libfat reports into a vhdimap.WalkSkip. A revisit
+// is not one: the directory was read under the name that reached it first.
+//
+// The reasons libfat defines each concern the directory e, and name it by its
+// first cluster, which is what its entries carry as their parent; see
+// entryFrom. A reason this adapter does not know names nothing, so it reads as
+// a directory the walk cannot say.
+func skipOf(path string, e libfat.DirEntry, reason libfat.SkipReason, err error) (vhdimap.WalkSkip, bool) {
+	s := vhdimap.WalkSkip{Path: path, Reason: string(reason)}
+	if err != nil {
+		s.Detail = err.Error()
+	}
+	switch reason {
+	case libfat.SkipRevisit:
+		return vhdimap.WalkSkip{}, false
+	case libfat.SkipReadError, libfat.SkipDepthLimit, libfat.SkipInvalidCluster,
+		libfat.SkipDeletedUnrecoverable, libfat.SkipTruncatedListing:
+		// The root is reported without a record, so it keeps the zero ID.
+		// dirNumber would not do here: it would name the FAT12 and FAT16 root,
+		// and on FAT32 the root has a cluster of its own, so the skip would
+		// point at a directory that does not exist.
+		s.ID = vhdimap.FileID{Number: uint64(e.FirstCluster) << 32}
+	}
+	return s, true
 }
 
 // FileByID returns one directory record by identity, from the index.
@@ -196,7 +262,7 @@ func (vol *Volume) entryFrom(path string, parentFirstCluster uint32, e libfat.Di
 	}
 	return vhdimap.FileEntry{
 		ID:       pack(fid.ParentFirstCluster, fid.EntrySlotIndex),
-		ParentID: vhdimap.FileID{Number: uint64(parentFirstCluster) << 32},
+		ParentID: vhdimap.FileID{Number: dirNumber(parentFirstCluster)},
 		Name:     e.Name,
 		Path:     path,
 		Size:     int64(e.Size),
@@ -218,10 +284,15 @@ func (vol *Volume) lookup(ctx context.Context, id vhdimap.FileID) (libfat.DirEnt
 	}
 	vol.mu.Lock()
 	e, ok := vol.index[id]
+	partial := vol.indexPartial
 	vol.mu.Unlock()
 	if !ok {
 		parent, slot := unpack(id)
-		return libfat.DirEntry{}, fmt.Errorf("fat: no entry at slot %d of directory cluster %d", slot, parent)
+		err := fmt.Errorf("fat: no entry at slot %d of directory cluster %d", slot, parent)
+		if partial {
+			err = fmt.Errorf("%w; the index comes from a partial walk that could not read every directory", err)
+		}
+		return libfat.DirEntry{}, err
 	}
 	return e, nil
 }
@@ -256,19 +327,37 @@ func (vol *Volume) buildIndex(ctx context.Context) error {
 	}
 
 	vol.mu.Lock()
-	vol.index = index
-	vol.indexed = true
+	vol.index, vol.indexed, vol.indexPartial = index, true, false
 	vol.mu.Unlock()
 	return nil
+}
+
+// fixedRootCluster stands in for the FAT12 and FAT16 root directory, which has
+// no cluster and which libfat names 0. Left as 0, the root's first record would
+// pack to the zero FileID, which vhdimap reserves for no identity at all. The
+// format reserves cluster 1, so no directory begins there to collide with.
+const fixedRootCluster = 1
+
+// dirNumber is the high half of an identity: the directory's first cluster.
+func dirNumber(firstCluster uint32) uint64 {
+	if firstCluster == 0 {
+		firstCluster = fixedRootCluster
+	}
+	return uint64(firstCluster) << 32
 }
 
 // pack folds FAT's composite identity into the single number vhdimap.FileID
 // carries. The parent's first cluster takes the high 32 bits and the slot index
 // the low 32, which are the natural widths of both.
 func pack(parentFirstCluster, entrySlotIndex uint32) vhdimap.FileID {
-	return vhdimap.FileID{Number: uint64(parentFirstCluster)<<32 | uint64(entrySlotIndex)}
+	return vhdimap.FileID{Number: dirNumber(parentFirstCluster) | uint64(entrySlotIndex)}
 }
 
+// unpack reverses pack, naming the fixed root 0 again as libfat does.
 func unpack(id vhdimap.FileID) (parentFirstCluster, entrySlotIndex uint32) {
-	return uint32(id.Number >> 32), uint32(id.Number)
+	parentFirstCluster = uint32(id.Number >> 32)
+	if parentFirstCluster == fixedRootCluster {
+		parentFirstCluster = 0
+	}
+	return parentFirstCluster, uint32(id.Number)
 }

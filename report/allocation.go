@@ -269,6 +269,65 @@ type ChangedVolume struct {
 	// Notes record why the volume's result is limited, such as a filesystem
 	// with no stable file identity making rename detection inferential.
 	Notes []string `json:"notes,omitempty"`
+
+	// Partial is set when part of either state could not be read and the
+	// comparison was asked to go ahead with the rest. Files then lists only the
+	// changes that what was skipped cannot have caused.
+	Partial bool `json:"partial,omitempty"`
+
+	// Skipped lists the parts of either state that could not be read.
+	Skipped []SkippedRegion `json:"skipped,omitempty"`
+
+	// NotCompared lists files a partial comparison found but did not classify,
+	// because what could not be read might change the answer.
+	NotCompared []UncomparedFile `json:"not_compared,omitempty"`
+}
+
+// SkippedRegion is part of one state a partial walk could not read: a directory
+// whose listing was not read in full, or a run of file records.
+type SkippedRegion struct {
+	// State is "older" or "newer".
+	State string `json:"state"`
+
+	// Path is where the omission sits, when the walk knew.
+	Path string `json:"path,omitempty"`
+
+	// FileNumber identifies a directory when Records is zero, in the terms its
+	// entries name their parent; otherwise it is the first record of the run.
+	// Zero means the walk could not say which directory.
+	FileNumber uint64 `json:"file_number"`
+	Records    uint64 `json:"records,omitempty"`
+
+	// Reason is the filesystem library's token, such as "read-error".
+	Reason string `json:"reason"`
+
+	// Detail is the error behind it, meant to be shown rather than parsed.
+	Detail string `json:"detail,omitempty"`
+}
+
+// UncomparedFile is a file a partial comparison found but did not classify.
+type UncomparedFile struct {
+	// Path is the file's path in the newer state, or in the older one when the
+	// newer state did not deliver it.
+	Path string `json:"path"`
+
+	// PreviousPath is the older state's path, when the file was found in both
+	// under different paths.
+	PreviousPath string `json:"previous_path,omitempty"`
+
+	// FoundIn is "older", "newer" or "both".
+	FoundIn string `json:"found_in"`
+
+	FileNumber uint64 `json:"file_number"`
+	Generation uint64 `json:"generation"`
+	Size       int64  `json:"size"`
+
+	// Reason is a stable token saying why the file was not classified, such as
+	// "absence-unproven". Match on it.
+	Reason string `json:"reason"`
+
+	// Detail is the error behind a failed lookup.
+	Detail string `json:"detail,omitempty"`
 }
 
 // ChangeReport describes what a checkpoint wrote.

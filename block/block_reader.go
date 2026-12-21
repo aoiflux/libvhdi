@@ -67,12 +67,7 @@ func (br *VHDBlockReader) readSegment(dst []byte, virtualOffset int64) (int, err
 		return 0, io.EOF
 	}
 
-	// How many bytes are available within this block
-	available := int64(br.blockSize) - offsetInBlock
-	want := int64(len(dst))
-	if want > available {
-		want = available
-	}
+	want := min(int64(len(dst)), int64(br.blockSize)-offsetInBlock)
 
 	fileOffset, err := bat.BlockOffsetVHD(br.bat, blockIndex)
 	if err != nil {
@@ -189,11 +184,7 @@ func (br *VHDXBlockReader) readSegment(dst []byte, virtualOffset int64) (int, er
 		return 0, io.EOF
 	}
 
-	available := int64(br.blockSize) - offsetInBlock
-	want := int64(len(dst))
-	if want > available {
-		want = available
-	}
+	want := min(int64(len(dst)), int64(br.blockSize)-offsetInBlock)
 
 	entry := br.bat.Entries[blockIndex]
 

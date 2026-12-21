@@ -92,6 +92,7 @@ type VirtualDisk struct {
 // fileSize must be the total size of the file in bytes.
 // For differencing disks, call SetParent before reading.
 func OpenVHD(r io.ReaderAt, fileSize int64) (*VirtualDisk, error) {
+	r = requireFullReads(r)
 	fp := NewVHDFooterParser(r)
 	footer, footerSource, footerBytes, err := fp.readFooterWithRecovery(fileSize)
 	if err != nil {
@@ -195,6 +196,8 @@ func OpenVHDX(r io.ReaderAt, fileSize int64) (*VirtualDisk, error) {
 }
 
 func openVHDX(r io.ReaderAt, fileSize int64, allowDirty bool) (*VirtualDisk, error) {
+	r = requireFullReads(r)
+
 	// Parse image header (primary + backup) from the file itself. The headers
 	// live outside the log's reach, so they are read before any replay.
 	ihp := NewVHDXImageHeaderParser(r)
