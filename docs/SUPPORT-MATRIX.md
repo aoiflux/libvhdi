@@ -1,9 +1,9 @@
 # Support matrix
 
 What libvhdi reads, what it does not, and what is not a VHD/VHDX concept at all.
-Current as of v0.5.0.
+Current as of v0.5.1.
 
-Three symbols are used throughout: **✔** supported, **~** partial (with the
+Four symbols are used throughout: **✔** supported, **~** partial (with the
 limit named), **✘** not supported, **–** not applicable to the format.
 
 ## VHD

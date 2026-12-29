@@ -24,6 +24,52 @@ link time, so it reports what was actually compiled in and cannot be wrong.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-29
+
+`change` moves to libntfs v0.5.0, and the README gains a logo and a new layout.
+Change reports are unchanged: on two real Windows checkpoints they match 0.5.0's
+line for line. The core module's code is unchanged and still has no
+dependencies. No API change.
+
+### Changed
+
+- **`change` and `examples/changes` use libntfs v0.5.0**, from v0.4.0. The NTFS
+  adapter calls nothing whose behaviour that release changes, so a change report
+  is the same:
+  - libntfs now decodes a file the Windows Overlay Filter compacted (CompactOS),
+    where it returned `ErrWOFCompressed`. The adapter never reads file content.
+    It already mapped every data stream of a file, so the `WofCompressedData`
+    stream that holds such a file's content was already in its extent map.
+  - `Volume.Open` now opens a live record with no usable `$FILE_NAME`, and
+    refuses an extension record with no name with `ErrExtensionRecord`. The
+    adapter reads records by number with `GetMFTEntry`, never with
+    `Volume.Open`.
+  - A caller that takes the libntfs volume from `ntfs.Volume.Volume()` gets
+    v0.5.0's behaviour: a read of a WOF-compacted file returns its content.
+- **The satellites require libvhdi v0.5.1**, and `examples/changes` requires
+  `change` v0.5.1, so the core and `change` stay tagged in step.
+- **The README has a logo and a new layout**: a header with badges, a short
+  "Why libvhdi", a task guide, and the features grouped by purpose. What it
+  describes is unchanged.
+
+### Fixed
+
+- Two README examples did not compile. In the extent provenance and chain
+  provenance examples, a literal line break split the `Printf` format string
+  where `\n` belonged.
+
+### Tests
+
+- The `change` suite passes against libntfs v0.5.0, with and without the race
+  detector.
+- `examples/changes -json` was built twice, with libntfs v0.4.0 and with v0.5.0,
+  and run on two frozen Hyper-V checkpoints: Windows 10 20H2 (a report of
+  6,065,911 lines) and Windows Server 2016 (11,525 lines). Each pair of reports
+  is identical apart from the time it was generated.
+- A module outside the repository that requires `change` v0.5.1 and imports
+  every adapter builds and vets. Go ignores `change`'s own `replace` line there,
+  as it will for every user.
+
 ## [0.5.0] - 2026-12-21
 
 `change` can now compare the part of a damaged volume it can read, when asked,
@@ -1099,7 +1145,8 @@ the data stream, guarded by `TestFixedVHD_ReadAtDoesNotLeakFooter`.
 Initial release. VHD and VHDX parsing, fixed and dynamic disks, checksum
 verification.
 
-[Unreleased]: https://github.com/aoiflux/libvhdi/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/aoiflux/libvhdi/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/aoiflux/libvhdi/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/aoiflux/libvhdi/compare/v0.4.3...v0.5.0
 [0.4.3]: https://github.com/aoiflux/libvhdi/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/aoiflux/libvhdi/compare/v0.4.1...v0.4.2

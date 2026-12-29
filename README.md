@@ -1,87 +1,69 @@
-# libvhdi
+<div align="center">
 
-libvhdi is a pure Go library for reading VHD and VHDX virtual disk images.
+<img src="assets/logo.svg" alt="libvhdi" width="520">
 
-It is designed to be easy to embed in forensic tools, analysis pipelines, and
-any application that needs to inspect the contents of virtual hard disk files
-without an external C dependency.
+<h1>libvhdi</h1>
 
-## Features
+**Read VHD and VHDX virtual disks in pure Go, Hyper-V checkpoints included, with zero dependencies.**
 
-- Pure Go (no CGO dependency)
-- Root import API: `github.com/aoiflux/libvhdi`
-- VHD format support:
-  - Fixed disks
-  - Dynamic (sparse) disks
-  - Differencing (child) disks
-- VHDX format support:
-  - Fixed disks
-  - Dynamic (sparse) disks
-  - Differencing (child) disks
-  - Partial block reads via sector bitmap (state-7 blocks)
-- Automatic format detection (`Open`, `OpenFile`)
-- Automatic differencing parent chain resolution, verified against the identity
-  recorded in each child — no manual `SetParent` wiring
-- Sector-granular differencing resolution: partially-written blocks are resolved
-  against the parent chain per sector, not per block
-- Size derived from the reader; no explicit length needed for `*os.File`,
-  `*bytes.Reader`, `io.SectionReader` or `fs.File`
-- Sparse-aware extent mapping (`Extents`), reporting holes and per-sector
-  provenance through a differencing chain
-- Virtual-to-file offset resolution (`VirtualToFileOffset`)
-- `io.ReaderAt`-compatible decoded stream for random-access reads
-- VHDX log replay into a read-only in-memory overlay, so a captured image reads
-  as its last committed state without being modified
-- Fails closed on missing parents, unreplayable logs and malformed headers rather
-  than substituting zeroes
-- Hardware-accelerated CRC-32C (Castagnoli via SSE4.2 on x86) for VHDX
-- Bulk BAT reads — single `ReadAt` call for the full allocation table
-- Checkpoint tree discovery (`DiscoverChain`) — the full parent→children graph
-  of a Hyper-V checkpoint directory, read from headers alone
-- Block-level change tracking (`ChangedExtents`) — which byte ranges a
-  checkpoint wrote, including regions it explicitly cleared
-- File-level change tracking, in the opt-in `libvhdi/change` module — which
-  *files* a checkpoint added, deleted, modified or renamed, across NTFS, ext,
-  XFS, FAT, exFAT and HFS+, with each finding carrying the confidence its
-  evidence supports
-- Sparse streaming (`Stream`) — reads only what is backed, so a 4 TB device
-  holding 8 GB costs 8 GB of reads
-- Versioned JSON reports (`report`) — disk, chain, checkpoint, allocation,
-  integrity and change documents, each schema-versioned and self-describing
-- Structured errors carrying the operation, format, byte offset and field at
-  fault, with `ErrUnsupportedFeature` distinct from `ErrCorruptImage`
-- **Zero dependencies, enforced in CI.** The core module has no `require` line
-  and no `go.sum`, and a CI job fails the build if anything outside the standard
-  library becomes reachable
+[![Go Reference](https://pkg.go.dev/badge/github.com/aoiflux/libvhdi.svg)](https://pkg.go.dev/github.com/aoiflux/libvhdi)
+[![CI](https://github.com/aoiflux/libvhdi/actions/workflows/ci.yml/badge.svg)](https://github.com/aoiflux/libvhdi/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/aoiflux/libvhdi)](https://github.com/aoiflux/libvhdi/releases)
+[![Go version](https://img.shields.io/github/go-mod/go-version/aoiflux/libvhdi)](go.mod)
+[![License: MIT](https://img.shields.io/github/license/aoiflux/libvhdi)](LICENSE)
 
-## Documentation
+[Quick start](#quick-start) ·
+[Guide](#guide) ·
+[Features](#features) ·
+[API](#api) ·
+[Examples](#example-programs) ·
+[Docs](#documentation) ·
+[Changelog](CHANGELOG.md)
 
-| Document | Covers |
-| --- | --- |
-| [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) | What is supported, what is not, and what is not a VHD/VHDX concept |
-| [docs/SPEC-COMPLIANCE.md](docs/SPEC-COMPLIANCE.md) | Deliberate deviations, recovery paths beyond the specification, and the qemu disagreement |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Module layout, the zero-dependency constraint, and the three tiers of change tracking |
-| [docs/FORENSICS.md](docs/FORENSICS.md) | What the library guarantees, what to check before trusting a result, and the limitations worth stating in a report |
-| [docs/MIGRATION.md](docs/MIGRATION.md) | Upgrading to v0.5.0, v0.4.0 and v0.3.0. Most consumers need no changes |
-| [Release notes](https://github.com/aoiflux/libvhdi/releases/latest) | What changed in the current release, why it matters, and what it does not claim |
-| [CHANGELOG.md](CHANGELOG.md) | Release history |
+</div>
 
-## Install
+libvhdi decodes VHD and VHDX images, differencing chains and Hyper-V
+checkpoints included, into the virtual disk they describe. It is built to be
+embedded in forensic tools, analysis pipelines and any program that needs to
+look inside a virtual hard disk without a C dependency.
 
-```
+## Why libvhdi
+
+- **Read-only, always.** Nothing in the library writes to an image. A VHDX log
+  is replayed into memory, so a captured image reads as its last committed
+  state while the file stays byte-identical.
+- **Checkpoints resolve themselves.** Open the newest disk and its parents are
+  found and checked against the identity each child records. A partially
+  written block is resolved sector by sector.
+- **Loud failures.** A missing parent, an unreplayable log or a malformed header
+  is an error, never zeroes. Errors name the operation, format, offset and field
+  at fault.
+- **Every byte accounted for.** Extents report the holes, and which file in the
+  chain supplies each sector.
+- **Change tracking.** The core reports which byte ranges a checkpoint wrote.
+  The opt-in `change` module reports which files it added, deleted, modified or
+  renamed.
+- **No dependencies.** The core module has no `require` line, and CI fails the
+  build if anything outside the standard library becomes reachable.
+- **Safe to share.** `ReadAt` is safe for concurrent use, and tested under the
+  race detector.
+
+## Installation
+
+```bash
 go get github.com/aoiflux/libvhdi
 ```
 
 File-level change detection is a separate module, so the core keeps no
 dependencies:
 
-```
+```bash
 go get github.com/aoiflux/libvhdi/change
 ```
 
-## Quick Start
+Requires Go 1.25 or later.
 
-### Open any VHD or VHDX file
+## Quick Start
 
 ```go
 package main
@@ -114,6 +96,91 @@ func main() {
 	fmt.Printf("read %d bytes from offset 0\n", n)
 }
 ```
+
+## Guide
+
+| I want to | Read |
+|---|---|
+| Open a checkpoint and have its parents found | [Differencing chains resolve themselves](#differencing-chains-resolve-themselves) |
+| Open from a reader rather than a path | [Open from an io.ReaderAt](#open-from-an-ioreaderat) |
+| Image only the parts of a disk that hold data | [Sparse-aware acquisition with extents](#sparse-aware-acquisition-with-extents) |
+| Find where a virtual offset sits in the image file | [Virtual-to-file offset resolution](#virtual-to-file-offset-resolution) |
+| Map a Hyper-V checkpoint directory | [Checkpoint trees and differencing chains](#checkpoint-trees-and-differencing-chains) |
+| See which files a checkpoint changed | [File-level checkpoint diff](#file-level-checkpoint-diff) |
+| Get a JSON report, or examine an image that will not open | [JSON reports](#json-reports) |
+| Know what a result proves before relying on it | [docs/FORENSICS.md](docs/FORENSICS.md) |
+| Upgrade from an earlier version | [docs/MIGRATION.md](docs/MIGRATION.md) |
+
+## Features
+
+| Disk type | VHD | VHDX |
+|---|:---:|:---:|
+| Fixed | ✔ | ✔ |
+| Dynamic (sparse) | ✔ | ✔ |
+| Differencing (checkpoints) | ✔ | ✔ |
+
+A differencing chain may mix the two formats, in either order; see
+[docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) for the one caveat.
+
+**Reading**
+
+- Root import API: `github.com/aoiflux/libvhdi`
+- Automatic format detection (`Open`, `OpenFile`)
+- `io.ReaderAt`-compatible decoded stream for random-access reads
+- Size derived from the reader; no explicit length needed for `*os.File`,
+  `*bytes.Reader`, `io.SectionReader` or `fs.File`
+- Automatic differencing parent chain resolution, verified against the identity
+  recorded in each child — no manual `SetParent` wiring
+- Sector-granular differencing resolution: partially-written blocks are resolved
+  against the parent chain per sector, not per block
+- Partial block reads via the sector bitmap (VHDX state-7 blocks), one read per
+  run of written sectors
+- VHDX log replay into a read-only in-memory overlay, so a captured image reads
+  as its last committed state without being modified
+- Hardware-accelerated CRC-32C (Castagnoli via SSE4.2 on x86) for VHDX
+- Bulk BAT reads — single `ReadAt` call for the full allocation table
+
+**Mapping and change tracking**
+
+- Sparse-aware extent mapping (`Extents`), reporting holes and per-sector
+  provenance through a differencing chain
+- Virtual-to-file offset resolution (`VirtualToFileOffset`)
+- Sparse streaming (`Stream`) — reads only what is backed, so a 4 TB device
+  holding 8 GB costs 8 GB of reads
+- Checkpoint tree discovery (`DiscoverChain`) — the full parent→children graph
+  of a Hyper-V checkpoint directory, read from headers alone
+- Block-level change tracking (`ChangedExtents`) — which byte ranges a
+  checkpoint wrote, including regions it explicitly cleared
+- File-level change tracking, in the opt-in `libvhdi/change` module — which
+  *files* a checkpoint added, deleted, modified or renamed, across NTFS, ext,
+  XFS, FAT, exFAT and HFS+, with each finding carrying the confidence its
+  evidence supports
+
+**Reports and errors**
+
+- Versioned JSON reports (`report`) — disk, chain, checkpoint, allocation,
+  integrity and change documents, each schema-versioned and self-describing
+- Structured errors carrying the operation, format, byte offset and field at
+  fault, with `ErrUnsupportedFeature` distinct from `ErrCorruptImage`
+- Fails closed on missing parents, unreplayable logs and malformed headers rather
+  than substituting zeroes
+- **Zero dependencies, enforced in CI.** The core module has no `require` line
+  and no `go.sum`, and a CI job fails the build if anything outside the standard
+  library becomes reachable
+
+## Documentation
+
+| Document | Covers |
+| --- | --- |
+| [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) | What is supported, what is not, and what is not a VHD/VHDX concept |
+| [docs/SPEC-COMPLIANCE.md](docs/SPEC-COMPLIANCE.md) | Deliberate deviations, recovery paths beyond the specification, and the qemu disagreement |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Module layout, the zero-dependency constraint, and the three tiers of change tracking |
+| [docs/FORENSICS.md](docs/FORENSICS.md) | What the library guarantees, what to check before trusting a result, and the limitations worth stating in a report |
+| [docs/MIGRATION.md](docs/MIGRATION.md) | Upgrading to v0.5.0, v0.4.0 and v0.3.0. Most consumers need no changes |
+| [Release notes](https://github.com/aoiflux/libvhdi/releases/latest) | What changed in the current release, why it matters, and what it does not claim |
+| [CHANGELOG.md](CHANGELOG.md) | Release history |
+
+## Usage
 
 ### Open from an io.ReaderAt
 
@@ -177,7 +244,7 @@ disk, err := libvhdi.OpenFileWith("snapshot-3.vhdx", &libvhdi.Options{
 `FSParentResolver` resolves against an `fs.FS`, and `ParentResolverFunc` adapts
 any function for chains held in a database, object store or acquisition format.
 
-### Manual parent wiring
+### Open a specific format
 
 ```go
 f, err := os.Open("disk.vhd")
@@ -194,7 +261,7 @@ if err != nil {
 defer disk.Close()
 ```
 
-### Differencing disk parent chaining
+### Attach a parent by hand
 
 ```go
 parent, err := libvhdi.OpenFile("base.vhdx")
@@ -252,8 +319,7 @@ parent runs:
 ```go
 for _, e := range extents {
     if e.Kind == libvhdi.ExtentMapped {
-        fmt.Printf("virtual %d..%d <- %s +%d (chain depth %d)
-",
+        fmt.Printf("virtual %d..%d <- %s +%d (chain depth %d)\n",
             e.VirtualOffset, e.End(), e.Path, e.FileOffset, e.ChainIndex)
     }
 }
@@ -436,7 +502,7 @@ built with them is one libvhdi accepts. None of them touches a file.
 | `FormatVersion1`, `FixedDataOffset`, `CreatorOSWindows`       | Footer field values: version 1.0, a fixed disk's Data Offset, `"Wi2k"`         |
 | `FeatureTemporary`, `FeatureReserved`                         | Footer feature flags; `FeatureReserved` must always be set                     |
 
-## Included Example Programs
+## Example Programs
 
 Two of these — `offsets` and `changes` — are **separate modules** with their own
 `go.mod`, because they use filesystem libraries and the core module must never
@@ -444,7 +510,7 @@ require one. They therefore do not build from the repository root: `cd` into the
 example's directory first, as the commands below do. Everything else runs from
 the root in the usual way.
 
-### 1) Partition table and filesystem detection
+### Partition table and filesystem detection
 
 ```
 cd examples/offsets && go run . [flags] <disk.vhd|disk.vhdx>
@@ -497,7 +563,7 @@ Filesystem backing file offset: 12582912
 ---
 ```
 
-### 2) Checkpoint trees and differencing chains
+### Checkpoint trees and differencing chains
 
 ```
 go run ./examples/chain [-json] [-recursive] <directory|disk>
@@ -524,7 +590,7 @@ this tree has branched into 2 devices:
   which one is current cannot be determined from the disks.
 ```
 
-### 3) JSON reports
+### JSON reports
 
 ```
 go run ./examples/report -kind <disk|chain|allocation|integrity|change> <disk>
@@ -548,13 +614,13 @@ $ report -kind integrity damaged.vhd
 That image opened, from its mirror footer, and the document records both the
 recovery and the warning that qualifies it.
 
-### 4) Hex dump from the decoded stream
+### Hex dump from the decoded stream
 
 ```
 go run ./examples/readat <disk> <offset> <length>
 ```
 
-### 5) File-level checkpoint diff
+### File-level checkpoint diff
 
 ```
 cd examples/changes && go run . [-since N] [-json] [-blocks] [-partial] <disk.avhdx>
@@ -655,8 +721,7 @@ Recording provenance for an evidence item means naming every file involved:
 
 ```go
 for _, link := range disk.Chain() {
-    fmt.Printf("%d: %s  %s  differencing=%v log=%v
-",
+    fmt.Printf("%d: %s  %s  differencing=%v log=%v\n",
         link.Index, link.Path, link.GUIDString(), link.IsDifferencing, link.HasLog)
 }
 if !disk.ChainComplete() {
@@ -741,3 +806,7 @@ The corpus tests compare the decoded stream byte for byte and probe block and
 sector boundaries with random-access reads. They skip when `LIBVHDI_CORPUS` is
 unset, and `TestCorpusHarnessSelfCheck` keeps the harness itself covered where
 the tooling is absent.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
