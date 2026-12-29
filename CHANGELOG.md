@@ -24,6 +24,46 @@ link time, so it reports what was actually compiled in and cannot be wrong.
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-29
+
+A security update for `change`. It moves to libntfs v0.5.1, which stops a forged
+NTFS image from making the library hold large amounts of memory. Anyone who runs
+`change` on images they do not trust should upgrade. Change reports of real
+volumes are unchanged. The core module's code is unchanged and still has no
+dependencies. No API change.
+
+### Security
+
+- **`change` and `examples/changes` use libntfs v0.5.1**, from v0.5.0. In
+  libntfs v0.4.0 and v0.5.0, the error for a damaged `$ATTRIBUTE_LIST` held one
+  error for every entry that could not be merged, and the record cache kept it
+  while the volume was open. Records can share one list, so a small forged image
+  could hold over 300 MB. libvhdi v0.5.0 and v0.5.1 used those versions. v0.4.3
+  used libntfs v0.3.6, which libntfs did not check.
+- Security IDs lost from a forged `$Secure` also take less memory: only the
+  first 256 keep a full description of the damage.
+
+### Changed
+
+- libntfs v0.5.1 refuses an `$ATTRIBUTE_LIST` longer than 256 KiB, the most NTFS
+  allows, with an error matching `ErrInvalidAttribute`. The limit was 64 MiB.
+- libntfs's `AttributeListError` now joins at most 17 failures and says how many
+  more there were. `errors.Is` and `errors.As` still find every kind they found
+  before. The NTFS adapter passes the error on and never lists its parts.
+- **The satellites require libvhdi v0.5.2**, and `examples/changes` requires
+  `change` v0.5.2, so the core and `change` stay tagged in step.
+
+### Tests
+
+- The `change` suite passes against libntfs v0.5.1, with and without the race
+  detector.
+- `examples/changes -json` was built with libntfs v0.5.0 and with v0.5.1, and
+  run on the two frozen Hyper-V checkpoints used for 0.5.1: Windows 10 20H2 and
+  Windows Server 2016. Each pair of reports is identical apart from the time it
+  was generated.
+- A module outside the repository that requires `change` v0.5.2 and imports
+  every adapter builds and vets.
+
 ## [0.5.1] - 2026-12-29
 
 `change` moves to libntfs v0.5.0, and the README gains a logo and a new layout.
@@ -1145,7 +1185,8 @@ the data stream, guarded by `TestFixedVHD_ReadAtDoesNotLeakFooter`.
 Initial release. VHD and VHDX parsing, fixed and dynamic disks, checksum
 verification.
 
-[Unreleased]: https://github.com/aoiflux/libvhdi/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/aoiflux/libvhdi/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/aoiflux/libvhdi/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/aoiflux/libvhdi/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/aoiflux/libvhdi/compare/v0.4.3...v0.5.0
 [0.4.3]: https://github.com/aoiflux/libvhdi/compare/v0.4.2...v0.4.3
